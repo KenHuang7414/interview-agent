@@ -39,6 +39,30 @@ class Turn:
         return self.skipped or self.score is not None
 
 
+def anchor_cited(turn: Turn) -> bool | None:
+    """這一題有沒有引用錨點段落。只有檢索類（有引用檢查）的題目才有意義，其他回傳 None。"""
+    check = turn.planned.check
+    if check is None:
+        return None
+    return bool(check.get("anchor_cited"))
+
+
+def anchor_citation_stats(turns) -> tuple[int, int]:
+    """回傳 (引用錨點段落的題數, 檢索類題數)，只統計主問題，不含追問。
+
+    檢索類是指出題時規劃為 portfolio 或 research_plan、有做引用檢查的題目。
+    引用檢查沒過而降級成一般題的，仍算在總數裡（它沒有引用錨點）。
+    沒有備審資料而直接改成一般題的，沒有做引用檢查，不算檢索類。
+    """
+    checked = [t for t in turns if not t.is_followup and anchor_cited(t) is not None]
+    return sum(1 for t in checked if anchor_cited(t)), len(checked)
+
+
+def format_anchor_citation(cited: int, total: int) -> str:
+    """沒有檢索類題目時顯示「—」，不顯示 0 / 0。"""
+    return f"{cited} / {total} 題" if total else "—"
+
+
 class InterviewSession:
     def __init__(
         self,
@@ -303,7 +327,11 @@ class InterviewSession:
         scores = [t.score.average() for t in self.main_turns if t.score]
         return round(mean(scores), 2) if scores else None
 
+    def anchor_citation(self) -> tuple[int, int]:
+        return anchor_citation_stats(self.main_turns)
+
     def export(self) -> dict:
+        cited, total = self.anchor_citation()
         return {
             "session_id": self.session_id,
             "profile": self.profile.name,
@@ -312,6 +340,8 @@ class InterviewSession:
             "planned_counts": dict(self.planned_counts),
             "actual_counts": dict(self.actual_counts()),
             "average": self.average(),
+            # 備審類（portfolio、research_plan）題目引用到錨點段落的題數；total 為 0 代表沒有這類題目
+            "anchor_citation": {"cited": cited, "total": total},
             "api_calls": self.calls,
             "tokens": {"input": self.input_tokens, "output": self.output_tokens},
             "turns": [
@@ -322,6 +352,7 @@ class InterviewSession:
                     "planned_kind": t.planned.planned_kind,
                     "question": t.planned.question.question,
                     "cited_chunk_ids": t.planned.question.cited_chunk_ids,
+                    "anchor_cited": anchor_cited(t),  # True / False；非檢索類題目為 None
                     "answer": t.answer,
                     "skipped": t.skipped,
                     "score": (
@@ -337,10 +368,12 @@ class InterviewSession:
 
     def export_markdown(self) -> str:
         e = self.export()
+        cited_total = (e["anchor_citation"]["cited"], e["anchor_citation"]["total"])
         lines = [
             f"# 面試練習紀錄（{e['profile']}）",
             "",
             f"- 題數：{self.n_questions}　亂數種子：{e['seed']}　整體平均：{e['average'] if e['average'] is not None else '無'}",
+            f"- 備審類題目引用錨點段落：{format_anchor_citation(cited_total[0], cited_total[1])}",
             "",
         ]
         for t in e["turns"]:

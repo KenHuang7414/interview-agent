@@ -9,7 +9,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
-import json
 import random
 
 import pandas as pd
@@ -17,7 +16,8 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from interview_agent import config, kb, materials, planner, profiles
-from interview_agent.session import BudgetExceeded, InterviewSession
+from interview_agent.htmlutil import js_string
+from interview_agent.session import BudgetExceeded, InterviewSession, format_anchor_citation
 
 st.set_page_config(page_title="面試練習 Agent", page_icon="🎤", layout="wide")
 
@@ -269,6 +269,8 @@ def start_interview() -> None:
         chunks=chunks, vectors=mat["vectors"] if mat else None,
         embed_fn=load_embedder() if chunks else None,
         advisor_text=cfg["advisor"],
+        # 執行時才讀 config，測試才能把紀錄檔與呼叫上限換掉
+        trace_file=config.APP_TRACE_FILE, max_calls=config.MAX_API_CALLS_PER_SESSION,
     )
     ss().stage = "interview"
     ss().pending, ss().pending_answer, ss().error, ss().budget_hit = "ask", None, None, False
@@ -460,12 +462,6 @@ def render_score_card(turn) -> None:
     )
 
 
-def js_string(text: str) -> str:
-    """轉成安全的 JavaScript 字串字面值。題目是 LLM 的輸出，不能讓它跳出字串或結束 script。"""
-    out = json.dumps(text)  # ensure_ascii=True：中文與 U+2028/2029 都變成 \uXXXX 跳脫
-    return out.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
-
-
 def speak_button(text: str) -> None:
     """實驗性：用瀏覽器內建的 speechSynthesis 朗讀題目，找不到中文語音時只顯示提示。"""
     payload = js_string(text)
@@ -582,7 +578,11 @@ def render_interview() -> None:
             else:
                 st.button("🏁 查看結果", type="primary", on_click=finish_early)
 
-    if turn is not None and not turn.complete and not ss().get("pending") and not ss().get("error"):
+    awaiting_answer = (
+        turn is not None and not turn.complete
+        and not ss().get("pending") and not ss().get("error") and not ss().get("budget_hit")
+    )
+    if awaiting_answer:
         answer = st.chat_input("輸入你的回答（直接送出空白或「不知道」會跳過這題，不評分）")
         if answer is not None:
             request("evaluate", answer)
@@ -628,6 +628,11 @@ def render_result() -> None:
     st.markdown(
         f'整體平均　<span class="avg-big">{avg if avg is not None else "—"}</span> / 5',
         unsafe_allow_html=True,
+    )
+    cited, total = sess.anchor_citation()
+    st.markdown(
+        f"備審類題目引用錨點段落：**{format_anchor_citation(cited, total)}**",
+        help="只統計「備審資料」與「研究計畫」題（不含追問）。沒有引用錨點段落的題目不會被降級，只是記錄下來。",
     )
     skipped = sum(t.skipped for t in sess.main_turns)
     if skipped:

@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import time
-from typing import TypeVar
+from pathlib import Path
+from typing import Callable, TypeVar
 
 from dotenv import load_dotenv
 from pydantic import BaseModel
@@ -31,7 +32,14 @@ def ask(
     model: str | None = None,
     max_tokens: int = 1500,
     meta: dict | None = None,
+    log_text: bool = True,
+    trace_file: Path | None = None,
+    on_usage: Callable[[dict], None] | None = None,
 ) -> T:
+    """log_text=False 時，紀錄只存輸入與輸出的字數，不存備審資料或回答的內容。
+
+    on_usage 會收到這次呼叫的 token 用量，App 用它更新活動面板。
+    """
     model = model or config.MODEL_FAST
     start = time.time()
     resp = get_client().messages.parse(
@@ -45,14 +53,34 @@ def ask(
     if result is None:
         raise ValueError(f"{agent} 沒有產生符合格式的輸出，stop_reason={getattr(resp, 'stop_reason', None)}")
     usage = getattr(resp, "usage", None)
+    input_tokens = getattr(usage, "input_tokens", None)
+    output_tokens = getattr(usage, "output_tokens", None)
+    seconds = round(time.time() - start, 2)
+    if log_text:
+        content = {"user_input": user, "output": result.model_dump()}
+    else:
+        content = {
+            "user_chars": len(user),
+            "output_chars": len(result.model_dump_json()),
+        }
     tracing.log(
+        trace_file=trace_file,
         agent=agent,
         model=model,
-        user_input=user,
-        output=result.model_dump(),
-        input_tokens=getattr(usage, "input_tokens", None),
-        output_tokens=getattr(usage, "output_tokens", None),
-        seconds=round(time.time() - start, 2),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        seconds=seconds,
+        **content,
         **(meta or {}),
     )
+    if on_usage is not None:
+        on_usage(
+            {
+                "agent": agent,
+                "model": model,
+                "input_tokens": input_tokens or 0,
+                "output_tokens": output_tokens or 0,
+                "seconds": seconds,
+            }
+        )
     return result

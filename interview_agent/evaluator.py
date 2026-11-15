@@ -13,7 +13,8 @@ def is_blank_answer(answer: str) -> bool:
     return answer.strip().strip("。.!！ ").lower() in BLANK_ANSWERS
 
 
-def evaluate(q: Question, answer: str, chunk_by_id: dict) -> Score:
+def evaluate(q: Question, answer: str, chunk_by_id: dict, **llm_kwargs) -> Score:
+    """llm_kwargs 原樣傳給 llm.ask（log_text、trace_file、on_usage、meta）。"""
     context = "\n\n".join(
         f"[{i}] {chunk_by_id[i].text}" for i in q.cited_chunk_ids if i in chunk_by_id
     ) or "（沒有對應的備審資料）"
@@ -22,7 +23,7 @@ def evaluate(q: Question, answer: str, chunk_by_id: dict) -> Score:
         f"相關備審資料：\n{context}\n\n"
         f"面試者的回答：\n{answer}"
     )
-    score = llm.ask("evaluator", Score, SYSTEM, user)
+    score = llm.ask("evaluator", Score, SYSTEM, user, **llm_kwargs)
     for name in ("specificity", "relevance", "structure"):
         value = getattr(score, name)
         if not 1 <= value <= 5:

@@ -374,9 +374,11 @@ def render_setup() -> None:
     ss().setup_cfg = {
         "profile": effective, "n": n, "fixed_seed": fixed, "seed": int(seed), "advisor": advisor,
     }
-    st.button(
-        "🚀 開始面試", type="primary", on_click=start_interview, disabled=not effective.blueprint
-    )
+    # 不用 on_click：callback 會在腳本重跑之前執行，讀到的是上一次執行存下的過期設定。
+    # 按鈕回傳 True 時，上面的設定已經是這一次執行剛存好的。
+    if st.button("🚀 開始面試", type="primary", disabled=not effective.blueprint):
+        start_interview()
+        st.rerun()
 
 
 # ---------- B. 面試畫面 ----------

@@ -14,8 +14,14 @@ RETRIEVAL_KINDS = ("portfolio", "research_plan")
 POOL_KINDS = ("domain", "problem_solving", "general")
 
 
+def _rank(kind: str) -> int:
+    """類別在 KINDS 裡的固定順位。平手時用它決勝，結果才不會受 blueprint 排列順序影響。"""
+    return profiles.KINDS.index(kind)
+
+
 def allocate_counts(blueprint, n_questions: int) -> dict[str, int]:
-    """最大餘數法：先給每類取整數部分，剩下的名額依小數部分由大到小補，同分時比重高者優先。
+    """最大餘數法：先給每類取整數部分，剩下的名額依小數部分由大到小補，同分時比重高者優先，
+    再同分就依 KINDS 的固定順序。
 
     題數少於類別數時，先只保留比重最高的 n 類，其餘類別拿 0 題。
     """
@@ -23,14 +29,15 @@ def allocate_counts(blueprint, n_questions: int) -> dict[str, int]:
     if not items or n_questions <= 0:
         return {}
     if n_questions < len(items):
-        # sorted 是穩定排序，同比重時保留 blueprint 裡排在前面的
-        items = sorted(items, key=lambda t: -t[2])[:n_questions]
+        items = sorted(items, key=lambda t: (-t[2], _rank(t[1]), t[0]))[:n_questions]
         items.sort(key=lambda t: t[0])
     total = sum(w for _, _, w in items)
     raw = {i: n_questions * w / total for i, _, w in items}
     counts = {i: int(raw[i]) for i, _, _ in items}
     leftover = n_questions - sum(counts.values())
-    by_remainder = sorted(items, key=lambda t: (-(raw[t[0]] - counts[t[0]]), -t[2], t[0]))
+    by_remainder = sorted(
+        items, key=lambda t: (-(raw[t[0]] - counts[t[0]]), -t[2], _rank(t[1]), t[0])
+    )
     for i, _, _ in by_remainder[:leftover]:
         counts[i] += 1
 
@@ -48,13 +55,14 @@ def plan_session(blueprint, n_questions: int, seed: int) -> list[str]:
     prev: str | None = None
     while remaining:
         slots = sum(remaining.values())
-        candidates = [k for k in remaining if k != prev]
+        # 依 KINDS 的固定順序走，結果只取決於權重、題數與 seed，不受 blueprint 項目的排列影響
+        candidates = [k for k in profiles.KINDS if k in remaining and k != prev]
         # 某類剩下的題數已經多到「必須從現在開始隔著放」才放得完，就一定要選它
         urgent = [k for k in candidates if 2 * remaining[k] - 1 >= slots]
         if urgent:
             candidates = urgent
         if not candidates:  # 只剩同一類，避免不了就接受連續
-            candidates = list(remaining)
+            candidates = [k for k in profiles.KINDS if k in remaining]
         kind = rng.choices(candidates, weights=[remaining[k] for k in candidates])[0]
         order.append(kind)
         remaining[kind] -= 1

@@ -66,6 +66,51 @@ def test_fixed_seed_is_used_for_the_plan(calls, no_real_trace_written):
     assert "seed=42" in plan[0]
 
 
+def plan_text(at):
+    return [e["text"] for e in at.session_state["sess"].events if e["tag"] == "plan"][0]
+
+
+def test_ticking_fixed_seed_and_starting_in_the_same_run_uses_seed_42(calls, no_real_trace_written):
+    """勾選「固定亂數種子」與按「開始面試」在同一次執行送出時，開始按鈕不能讀到上一次執行存下的過期設定。"""
+    at = AppTest.from_file(APP, default_timeout=120)
+    at.run()
+    assert not at.exception, at.exception
+    next(c for c in at.checkbox if "固定亂數種子" in c.label).check()
+    next(b for b in at.button if "開始面試" in b.label).click()
+    at.run()  # 兩個動作一起送出，中間沒有任何重跑
+    assert not at.exception, at.exception
+    assert at.session_state["sess"].seed == 42
+    assert "seed=42）" in plan_text(at)
+
+
+def test_editing_the_seed_and_starting_in_the_same_run_uses_the_new_value(calls, no_real_trace_written):
+    """輸入框的值也不能是舊的。42 是預設值，所以改填 7 才分辨得出來。
+
+    輸入框要先勾選、等重跑完成才會解除停用（AppTest 與真人都不能操作停用中的輸入框）。
+    """
+    at = AppTest.from_file(APP, default_timeout=120)
+    at.run()
+    next(c for c in at.checkbox if "固定亂數種子" in c.label).check().run()
+    next(n for n in at.number_input if "亂數種子" in n.label).set_value(7)
+    next(b for b in at.button if "開始面試" in b.label).click()
+    at.run()  # 填數字與按開始一起送出
+    assert not at.exception, at.exception
+    assert at.session_state["sess"].seed == 7
+    assert "seed=7）" in plan_text(at)
+
+
+def test_two_fixed_seed_sessions_get_the_same_plan(calls, no_real_trace_written):
+    plans = []
+    for _ in range(2):
+        at = AppTest.from_file(APP, default_timeout=120)
+        at.run()
+        next(c for c in at.checkbox if "固定亂數種子" in c.label).check()
+        next(b for b in at.button if "開始面試" in b.label).click()
+        at.run()
+        plans.append(at.session_state["sess"].plan)
+    assert plans[0] == plans[1]
+
+
 def test_starting_calls_the_model_once_and_idle_reruns_add_nothing(calls, no_real_trace_written):
     at = start_app()
     assert calls == ["interviewer"]

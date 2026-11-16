@@ -71,6 +71,26 @@ def test_total_always_equals_n_questions():
         assert len(planner.plan_session(NCU, n, seed=3)) == n
 
 
+# 同權重、同題數、同種子，blueprint 項目的排列順序不可以影響結果
+ORDER_CASES = [
+    ({"portfolio": 30, "domain": 30, "problem_solving": 30, "general": 10}, 6),
+    ({"portfolio": 40, "research_plan": 30, "advisor_fit": 20, "general": 10}, 10),
+    ({"portfolio": 40, "research_plan": 30, "advisor_fit": 20, "general": 10}, 6),
+    ({"portfolio": 25, "domain": 25, "problem_solving": 25, "general": 25}, 6),  # 餘數全部同分
+    ({"portfolio": 1, "domain": 1, "general": 1}, 2),  # 題數少於類別數，且比重同分
+    ({"portfolio": 1, "research_plan": 1, "advisor_fit": 1, "domain": 1, "problem_solving": 1, "general": 1}, 4),
+]
+
+
+@pytest.mark.parametrize("weights,n", ORDER_CASES)
+def test_blueprint_order_does_not_change_the_plan(weights, n):
+    forward = bp(**weights)
+    backward = bp(**dict(reversed(list(weights.items()))))
+    assert planner.allocate_counts(forward, n) == planner.allocate_counts(backward, n)
+    for seed in range(10):
+        assert planner.plan_session(forward, n, seed) == planner.plan_session(backward, n, seed), seed
+
+
 # ---------- 錨點 ----------
 
 

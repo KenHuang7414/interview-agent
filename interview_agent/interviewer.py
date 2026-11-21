@@ -82,6 +82,12 @@ def _planned_user_message(kind, anchor, persona, asked, hits, followup_of) -> st
             "general": "指定的題目方向（已決定，不可更改）",
         }[kind]
         parts.append(f"{label}：\n{anchor.text}")
+        if kind == "domain" and anchor.private:
+            parts.append(
+                "這個錨點是面試者修過的一門課（課名、學期、成績）。請問「概念層級」的專業題，"
+                "例如問這門課裡某個概念在做什麼、為什麼需要它；不要編造面試者在課堂上的表現，"
+                "只可使用上面給定的課名與成績，也不要因為成績高低做評論。"
+            )
     asked_text = "\n".join(f"- {a}" for a in asked) or "（還沒有）"
     parts.append(f"已經問過的問題：\n{asked_text}")
     if followup_of:
@@ -119,10 +125,10 @@ def ask_planned_question(
         meta["retrieved"] = [
             {"id": c.id, "score": round(s, 3), "version": c.version} for c, s in hits
         ]
-    elif kind != "advisor_fit":
+    elif kind != "advisor_fit" and not anchor.private:
         meta["anchor"] = anchor.text  # 題庫項目，不是使用者的私人內容
     else:
-        meta["anchor_chars"] = len(anchor.text)
+        meta["anchor_chars"] = len(anchor.text)  # 教授文字、成績單課名這類私人內容只記字數
     q = llm.ask("interviewer", Question, PLANNED_SYSTEM, user, meta=meta, **llm_kwargs)
 
     check = None

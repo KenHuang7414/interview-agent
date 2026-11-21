@@ -17,3 +17,5 @@ ASSET_DIR = ROOT / "assets"
 APP_TRACE_FILE = ROOT / "traces" / "app.jsonl"
 MAX_API_CALLS_PER_SESSION = 40  # 每場面試最多呼叫幾次 API，避免意外花費
 FOLLOWUP_THRESHOLD = 3.5  # 評分平均低於這個值，且設定檔允許追問時，由程式觸發追問
+MAX_TRANSCRIPT_ATTEMPTS = 5  # 每個瀏覽器 session 最多讀取幾次成績單（重複的檔案用快取，不算次數）
+MAX_RELEVANCE_ATTEMPTS = 5  # 每個瀏覽器 session 最多標幾次「相關科目」

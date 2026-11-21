@@ -16,3 +16,9 @@ data/index/
 traces/
 *.sqlite
 exports/
+
+# 成績單與其他個人文件：不可以 commit
+transcripts/
+*.pdf
+*.jpg
+*.jpeg

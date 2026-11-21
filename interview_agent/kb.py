@@ -26,6 +26,8 @@ class Chunk:
     title: str
     text: str
     version: str  # 來源檔案內容的 hash 前 8 碼，檔案一改版本就變
+    page: int | None = None  # PDF 的頁碼（1 起算）；沒有頁碼概念的來源是 None
+    origin: str = ""  # 來自哪個上傳欄位（例如「書審資料」「讀書計畫」），沒有欄位概念時是空字串
 
 
 def file_version(path: Path) -> str:

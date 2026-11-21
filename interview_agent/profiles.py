@@ -26,6 +26,7 @@ KIND_LABELS = {
     "domain": "專業知識",
     "problem_solving": "解題方式",
     "general": "一般題",
+    "intro": "自我介紹",  # 固定開場，不是規劃器抽的題型，所以不在 KINDS 裡
 }
 
 # 設定檔沒有填 pool 時的後備內容。這些是通用情境，不涉及任何學校的資訊。

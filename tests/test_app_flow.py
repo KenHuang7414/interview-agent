@@ -49,12 +49,21 @@ def click(at, text):
     next(b for b in at.button if text in b.label).click().run()
 
 
-def start_app(*, fixed_seed=False):
+def set_toggle(at, text, value):
+    next(t for t in at.toggle if text in t.label).set_value(value)
+
+
+def start_app(*, fixed_seed=False, simulation=False, intro=False):
+    """預設把「模擬模式」與「固定自我介紹開場」關掉：這個檔案測的是原本的流程（開場就出題、答完看評分）。
+    兩個開關預設是開的，它們的測試在 test_app_modes.py。"""
     at = AppTest.from_file(APP, default_timeout=120)
     at.run()
     assert not at.exception, at.exception
+    set_toggle(at, "模擬模式", simulation)
+    set_toggle(at, "固定自我介紹開場", intro)
     if fixed_seed:
-        next(c for c in at.checkbox if "固定亂數種子" in c.label).check().run()
+        next(c for c in at.checkbox if "固定亂數種子" in c.label).check()
+    at.run()
     click(at, "開始面試")
     assert not at.exception, at.exception
     return at

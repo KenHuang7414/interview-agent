@@ -1,6 +1,7 @@
 """統一的模型呼叫：要求輸出符合指定格式，並把每次呼叫記進監控紀錄。"""
 from __future__ import annotations
 
+import base64
 import time
 from pathlib import Path
 from typing import Callable, TypeVar
@@ -35,18 +36,31 @@ def ask(
     log_text: bool = True,
     trace_file: Path | None = None,
     on_usage: Callable[[dict], None] | None = None,
+    pdf: bytes | None = None,
 ) -> T:
     """log_text=False 時，紀錄只存輸入與輸出的字數，不存備審資料或回答的內容。
 
     on_usage 會收到這次呼叫的 token 用量，App 用它更新活動面板。
+    pdf 有給的話，會用 document block（base64）把整份 PDF 連同 user 文字一起送出；
+    紀錄只多記 PDF 的位元組數。
     """
     model = model or config.MODEL_FAST
     start = time.time()
+    if pdf is None:
+        content = user
+    else:
+        content = [
+            {
+                "type": "document",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": base64.b64encode(pdf).decode("ascii")},
+            },
+            {"type": "text", "text": user},
+        ]
     resp = get_client().messages.parse(
         model=model,
         max_tokens=max_tokens,
         system=system,
-        messages=[{"role": "user", "content": user}],
+        messages=[{"role": "user", "content": content}],
         output_format=model_cls,
     )
     result = resp.parsed_output
@@ -62,6 +76,7 @@ def ask(
         content = {
             "user_chars": len(user),
             "output_chars": len(result.model_dump_json()),
+            **({"pdf_bytes": len(pdf)} if pdf is not None else {}),
         }
     tracing.log(
         trace_file=trace_file,

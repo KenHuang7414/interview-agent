@@ -19,7 +19,28 @@ def _rank(kind: str) -> int:
     return profiles.KINDS.index(kind)
 
 
-def allocate_counts(blueprint, n_questions: int) -> dict[str, int]:
+def allocate_counts(blueprint, n_questions: int, fixed_counts: dict[str, int] | None = None) -> dict[str, int]:
+    """分配各類題數。fixed_counts 指定的類別題數固定（不看比重），其餘題數依比重分配。
+
+    固定題數合計超過 n_questions 時，依 KINDS 的順序先佔位、占滿為止。其餘類別（blueprint 裡沒被固定的）
+    用最大餘數法分剩下的題數；如果沒有其他類別可分，總題數就只有固定的那些（比 n_questions 少）。
+    """
+    fixed = {k: max(0, int(v)) for k, v in (fixed_counts or {}).items() if v is not None}
+    if not fixed:
+        return _allocate_by_weight(blueprint, n_questions)
+    taken: dict[str, int] = {}
+    left = n_questions
+    for kind in profiles.KINDS:  # 固定的順序，結果才不會受字典排列影響
+        if kind in fixed:
+            take = min(fixed[kind], left)
+            if take > 0:
+                taken[kind] = take
+                left -= take
+    rest = _allocate_by_weight([item for item in blueprint if item.kind not in fixed], left)
+    return {**taken, **rest}
+
+
+def _allocate_by_weight(blueprint, n_questions: int) -> dict[str, int]:
     """最大餘數法：先給每類取整數部分，剩下的名額依小數部分由大到小補，同分時比重高者優先，
     再同分就依 KINDS 的固定順序。
 
@@ -47,9 +68,12 @@ def allocate_counts(blueprint, n_questions: int) -> dict[str, int]:
     return {k: v for k, v in result.items() if v > 0}
 
 
-def plan_session(blueprint, n_questions: int, seed: int) -> list[str]:
-    """回傳每一題的 kind。各類題數剛好等於配額，順序用 seed 洗牌，並盡量避免同類連續出現。"""
-    remaining = allocate_counts(blueprint, n_questions)
+def plan_session(blueprint, n_questions: int, seed: int, fixed_counts: dict[str, int] | None = None) -> list[str]:
+    """回傳每一題的 kind。各類題數剛好等於配額，順序用 seed 洗牌，並盡量避免同類連續出現。
+
+    fixed_counts 見 allocate_counts；固定題數只影響配額，順序一樣由 seed 決定，所以種子仍可重現。
+    """
+    remaining = allocate_counts(blueprint, n_questions, fixed_counts)
     rng = random.Random(seed)
     order: list[str] = []
     prev: str | None = None
@@ -82,6 +106,7 @@ class Anchor:
     text: str  # 給出題者看的錨點描述（主題、教授文字、檢索關鍵字）
     hits: list = field(default_factory=list)  # 檢索類別：[(Chunk, 分數)]，第一個是主要錨點
     note: str = ""  # 後備或循環的說明，顯示在活動面板
+    private: bool = False  # 錨點文字是使用者的私人資料（例如成績單的課名與成績）：只能顯示，不能寫進紀錄
 
     def fell_back_from(self, planned_kind: str, note: str) -> "Anchor":
         """標記這個錨點是因為 planned_kind 的來源不足才改用的。"""
@@ -152,6 +177,7 @@ def choose_anchor(
     pools: profiles.Pools | None = None,
     advisor_text: str = "",
     search_fn: Callable[[str], list] | None = None,
+    domain_private: bool = False,
 ) -> Anchor:
     """依類別決定錨點，並把用過的錨點記進 state。
 
@@ -191,4 +217,5 @@ def choose_anchor(
     used = state.used_pool.setdefault(kind, [])
     text, recycled = pick_pool_anchor(pool, used, seed, kind)
     used.append(text)
-    return Anchor(kind, kind, text, note="項目都用過了，從頭循環" if recycled else "")
+    private = domain_private and kind == "domain"
+    return Anchor(kind, kind, text, note="項目都用過了，從頭循環" if recycled else "", private=private)

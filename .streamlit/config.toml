@@ -1,7 +1,42 @@
+# 由 interview_agent/theme.py 產生：要改外觀請改 theme.py，再執行
+# uv run python scripts/check_contrast.py --write-config
 [theme]
-base = "dark"
-primaryColor = "#00e5ff"
-textColor = "#eef0ff"
+base = "light"
+primaryColor = "#9C5416"
+backgroundColor = "#FAF6EE"
+secondaryBackgroundColor = "#F1E8D8"
+textColor = "#3B2F2A"
+borderColor = "#A68F6B"
+showWidgetBorder = true
+baseFontSize = 18
+baseRadius = "0.6rem"
+buttonRadius = "0.6rem"
+linkColor = "#9C5416"
+headingFontSizes = ["34px", "28px", "22px", "20px", "19px", "18px"]
+headingFontWeights = [700, 700, 600, 600, 600, 600]
+greenColor = "#4F6F52"
+greenTextColor = "#34503A"
+greenBackgroundColor = "#E3EAD9"
+yellowColor = "#8A6D1E"
+yellowTextColor = "#5E4A10"
+yellowBackgroundColor = "#F3E8C6"
+orangeColor = "#8A6D1E"
+orangeTextColor = "#5E4A10"
+orangeBackgroundColor = "#F3E8C6"
+redColor = "#A63D2F"
+redTextColor = "#7E2A1F"
+redBackgroundColor = "#F3DAD2"
+blueColor = "#8A6B4A"
+blueTextColor = "#4A3D33"
+blueBackgroundColor = "#E9E2D3"
+chartCategoricalColors = ["#8C4A12", "#D9A14A", "#556B2F", "#55607A", "#7A4A6B", "#2F6B6B"]
+dataframeBorderColor = "#A68F6B"
+dataframeHeaderBackgroundColor = "#F1E8D8"
+dataframeHeaderTextColor = "#3B2F2A"
+showSidebarBorder = true
+
+[client]
+toolbarMode = "minimal"
 
 [browser]
 gatherUsageStats = false

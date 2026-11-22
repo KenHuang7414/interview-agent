@@ -178,3 +178,165 @@ def embed_chunks(chunks: list[Chunk], embed_fn=None) -> np.ndarray:
         return np.zeros((0, 0), dtype=np.float32)
     embed_fn = embed_fn or kb.embed
     return embed_fn([c.text for c in chunks])
+
+
+# ---------- 欄位式上傳：每個欄位各自切段、各自檢索 ----------
+
+FIELD_PORTFOLIO = "portfolio"  # 書審資料（其他有利審查資料）
+FIELD_RESEARCH = "research"  # 研究計畫
+FIELD_STUDY = "study"  # 讀書計畫
+FIELD_TRANSCRIPT = "transcript"  # 成績單：不切段、不檢索，由 transcript.py 抽取成課程表
+FIELD_LABELS = {
+    FIELD_PORTFOLIO: "書審資料",
+    FIELD_RESEARCH: "研究計畫",
+    FIELD_STUDY: "讀書計畫",
+    FIELD_TRANSCRIPT: "成績單",
+}
+# 段落 id 的 ASCII 前綴。完整的 id 是「欄位碼 + 檔案序號 # 段落序號」，例如 pf1#0、rp2#3；
+# 貼上的文字用 p 當檔案序號，例如 pfp#0。同樣的輸入一定得到同樣的 id。
+FIELD_ID_PREFIX = {FIELD_PORTFOLIO: "pf", FIELD_RESEARCH: "rp", FIELD_STUDY: "sp"}
+# 題型只能從它對應欄位的段落檢索
+KIND_FIELDS = {
+    "portfolio": (FIELD_PORTFOLIO,),
+    "research_plan": (FIELD_RESEARCH, FIELD_STUDY),
+}
+
+MIN_PARA_CHARS = 150  # 段落短於這個長度就和相鄰段落合併（暫定值）
+MAX_PARA_CHARS = 600  # 段落長於這個長度就切開（暫定值）
+
+_SENTENCE = re.compile(r"[^。！？!?；;\n]+[。！？!?；;\n]?")
+
+
+def extract_pdf_pages(filename: str, data: bytes, label: str = "貼上文字") -> list[str]:
+    """每頁一個字串（沒有文字的頁是空字串）。全部都抽不出文字時丟 NoTextError。"""
+    from pypdf import PdfReader
+
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        pages = [(page.extract_text() or "") for page in reader.pages]
+    except Exception as e:  # pypdf 對壞檔或加密檔會丟各種例外
+        raise MaterialError(f"{filename}：PDF 無法讀取（{type(e).__name__}）") from e
+    if not any(p.strip() for p in pages):
+        raise NoTextError(
+            f"{filename}：這份 PDF 抽不出文字，可能是掃描檔。請把內容貼到「{label}」的貼上文字欄位。"
+        )
+    return pages
+
+
+def _cut(text: str, max_chars: int) -> list[str]:
+    """把一段切成每塊不超過 max_chars：先依換行累積，單行太長再依句號切，最後才硬切。"""
+    if len(text) <= max_chars:
+        return [text]
+    pieces: list[str] = []
+    buf = ""
+
+    def push(part: str) -> None:
+        nonlocal buf
+        if buf and len(buf) + 1 + len(part) > max_chars:
+            pieces.append(buf)
+            buf = ""
+        buf = f"{buf}\n{part}" if buf else part
+
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        if len(line) <= max_chars:
+            push(line)
+            continue
+        for sentence in _SENTENCE.findall(line):
+            s = sentence.strip()
+            while len(s) > max_chars:  # 一句就超過上限，只好硬切
+                push(s[:max_chars])
+                s = s[max_chars:]
+            if s:
+                push(s)
+    if buf:
+        pieces.append(buf)
+    return pieces
+
+
+def _merge_short(units: list[str], min_chars: int, max_chars: int) -> list[str]:
+    """過短的單位和相鄰的合併，合併後不超過 max_chars；合不進去的短單位就保持原樣。"""
+    merged: list[str] = []
+    cur = ""
+    for u in units:
+        if not cur:
+            cur = u
+        elif len(cur) < min_chars and len(cur) + 1 + len(u) <= max_chars:
+            cur = f"{cur}\n{u}"
+        else:
+            merged.append(cur)
+            cur = u
+    if cur:
+        merged.append(cur)
+    if len(merged) >= 2 and len(merged[-1]) < min_chars and len(merged[-2]) + 1 + len(merged[-1]) <= max_chars:
+        merged[-2:] = [f"{merged[-2]}\n{merged[-1]}"]
+    return merged
+
+
+def split_paragraphs(
+    pages: list[tuple[int | None, str]],
+    *,
+    source: str,
+    id_prefix: str,
+    version: str,
+    origin: str,
+    min_chars: int = MIN_PARA_CHARS,
+    max_chars: int = MAX_PARA_CHARS,
+) -> list[Chunk]:
+    """沒有 markdown 標題的文字（PDF、貼上的純文字）依「空行、換行」切段。
+
+    pages 是 [(頁碼或 None, 該頁文字)]。先依空行分成段落，過長的依換行與句號再切，
+    過短的在同一頁內合併；段落不會跨頁，所以每段都有確定的頁碼。
+    """
+    chunks: list[Chunk] = []
+    for page_no, text in pages:
+        blocks = [b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()]
+        units = [piece for b in blocks for piece in _cut(b, max_chars)]
+        for body in _merge_short(units, min_chars, max_chars):
+            n = len(chunks)
+            title = f"{origin} 第{page_no}頁" if page_no else f"{origin} 第{n + 1}段"
+            chunks.append(Chunk(f"{id_prefix}#{n}", source, title, f"{title}\n{body}", version, page_no, origin))
+    return chunks
+
+
+def _split_free_text(text: str, *, source: str, id_prefix: str, version: str, origin: str) -> list[Chunk]:
+    """txt、md 與貼上的文字：有「## 」標題就依標題切，沒有就依空行與換行切。"""
+    if re.search(r"^## ", text, flags=re.MULTILINE):
+        chunks = split_text(text, source, version, stem=id_prefix)
+        for c in chunks:
+            c.origin = origin
+        return chunks
+    return split_paragraphs([(None, text)], source=source, id_prefix=id_prefix, version=version, origin=origin)
+
+
+def build_field_chunks(field_key: str, files: list[tuple[str, bytes]], pasted_text: str = "") -> MaterialSet:
+    """把一個上傳欄位的檔案與貼上文字切成段落。單一檔案失敗不影響其他檔案。"""
+    label, prefix = FIELD_LABELS[field_key], FIELD_ID_PREFIX[field_key]
+    result = MaterialSet()
+    for n, (name, data) in enumerate(files, start=1):
+        id_prefix, version = f"{prefix}{n}", hashlib.sha256(data).hexdigest()[:8]
+        try:
+            if PurePath(name).suffix.lower() == ".pdf":
+                pages = extract_pdf_pages(name, data, label)
+                chunks = split_paragraphs(
+                    list(enumerate(pages, start=1)), source=name, id_prefix=id_prefix, version=version, origin=label
+                )
+            else:
+                text = extract_text(name, data)  # txt、md；不支援的格式會丟 MaterialError
+                chunks = _split_free_text(text, source=name, id_prefix=id_prefix, version=version, origin=label)
+        except NoTextError as e:
+            result.errors.append(str(e))
+            result.scanned_pdfs.append(name)
+            continue
+        except MaterialError as e:
+            result.errors.append(str(e))
+            continue
+        result.chunks.extend(chunks)
+    if pasted_text.strip():
+        version = hashlib.sha256(pasted_text.encode("utf-8")).hexdigest()[:8]
+        result.chunks.extend(
+            _split_free_text(pasted_text, source=f"{label}（貼上文字）", id_prefix=f"{prefix}p", version=version, origin=label)
+        )
+    return result

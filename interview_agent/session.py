@@ -15,7 +15,7 @@ from pathlib import Path
 from statistics import mean
 
 from . import config, evaluator, interviewer, kb, planner, profiles, tracing
-from .models import Score
+from .models import Question, Score
 
 
 class BudgetExceeded(RuntimeError):
@@ -29,6 +29,7 @@ class Turn:
     answer: str | None = None
     score: Score | None = None
     skipped: bool = False  # 空白或「不知道」，沒有呼叫評分
+    is_intro: bool = False  # 固定的自我介紹開場：不算在題數、配額與整體平均裡
 
     @property
     def is_followup(self) -> bool:
@@ -63,6 +64,9 @@ def format_anchor_citation(cited: int, total: int) -> str:
     return f"{cited} / {total} 題" if total else "—"
 
 
+INTRO_TEXT = "請先做一個自我介紹。"
+
+
 class InterviewSession:
     def __init__(
         self,
@@ -72,20 +76,37 @@ class InterviewSession:
         *,
         chunks: list | None = None,
         vectors=None,
+        materials: dict | None = None,
         embed_fn=None,
         advisor_text: str = "",
+        domain_private: bool = False,
+        fixed_counts: dict[str, int] | None = None,
+        simulation: bool = False,
+        intro: bool = False,
         max_calls: int = config.MAX_API_CALLS_PER_SESSION,
         followup_threshold: float = config.FOLLOWUP_THRESHOLD,
         trace_file: Path | None = config.APP_TRACE_FILE,
         log_text: bool = False,
     ):
+        """materials 是 {題型: (段落清單, 向量)}：每種題型只從它對應欄位的段落檢索。
+
+        沒給 materials 但給了 chunks／vectors 時，備審資料與研究計畫兩種題型共用它們（舊的行為）。
+        domain_private=True 代表專業題的錨點是成績單的課程：只能顯示，不能寫進紀錄。
+        simulation 是模擬模式（畫面在結果頁之前不顯示評分），intro 是固定的自我介紹開場。
+        """
         self.profile = profile
-        self.n_questions = n_questions
         self.seed = seed
-        self.chunks = chunks or []
+        if materials is None:
+            materials = {kind: (chunks, vectors) for kind in planner.RETRIEVAL_KINDS} if chunks else {}
+        self._materials = materials
+        self.chunks = list({c.id: c for cs, _ in materials.values() for c in cs}.values())
         self.vectors = vectors
         self.embed_fn = embed_fn
         self.chunk_by_id = {c.id: c for c in self.chunks}
+        self.domain_private = domain_private
+        self.fixed_counts = dict(fixed_counts or {})
+        self.simulation = simulation
+        self.intro = intro
         self.advisor_text = advisor_text
         self.max_calls = max_calls
         self.followup_threshold = followup_threshold
@@ -93,7 +114,8 @@ class InterviewSession:
         self.log_text = log_text
         self.session_id = uuid.uuid4().hex[:8]
 
-        self.plan = planner.plan_session(profile.blueprint, n_questions, seed)
+        self.plan = planner.plan_session(profile.blueprint, n_questions, seed, self.fixed_counts)
+        self.n_questions = len(self.plan)  # 固定題數而沒有其他類別可分時，會比要求的少
         self.planned_counts = Counter(self.plan)
         self.hints = {}
         for item in profile.blueprint:
@@ -154,7 +176,12 @@ class InterviewSession:
 
     @property
     def main_turns(self) -> list[Turn]:
-        return [t for t in self.turns if not t.is_followup]
+        """正式題目的主問題：不含追問，也不含固定的自我介紹開場。"""
+        return [t for t in self.turns if not t.is_followup and not t.is_intro]
+
+    @property
+    def intro_turn(self) -> Turn | None:
+        return next((t for t in self.turns if t.is_intro), None)
 
     @property
     def current(self) -> Turn | None:
@@ -171,6 +198,7 @@ class InterviewSession:
         return bool(
             t
             and not t.is_followup
+            and not t.is_intro  # 自我介紹不觸發追問
             and t.score is not None
             and self.profile.persona.followup_depth > 0
             and t.score.average() < self.followup_threshold
@@ -184,12 +212,22 @@ class InterviewSession:
     def asked_questions(self) -> list[str]:
         return [t.planned.question.question for t in self.turns]
 
-    def search_fn(self):
-        if not self.chunks or self.vectors is None:
+    def search_fn(self, kind: str = "portfolio"):
+        """這個題型專用的檢索函式：只在它對應欄位的段落裡找。沒有資料就回傳 None。"""
+        chunks, vectors = self._materials.get(kind, ([], None))
+        if not chunks or vectors is None:
             return None
-        return lambda query: kb.search(
-            query, self.chunks, self.vectors, k=len(self.chunks), embed_fn=self.embed_fn
-        )
+        return lambda query: kb.search(query, chunks, vectors, k=len(chunks), embed_fn=self.embed_fn)
+
+    def begin_intro(self) -> Turn:
+        """固定的自我介紹開場：不呼叫模型出題，不算在題數與配額內。"""
+        if self.turns:
+            raise RuntimeError("自我介紹只能是第一題")
+        q = Question(question=INTRO_TEXT, cited_chunk_ids=[], is_general=True, reason="固定開場")
+        pq = interviewer.PlannedQuestion(q, "intro", "intro", planner.Anchor("intro", "intro", INTRO_TEXT))
+        turn = Turn(-1, pq, is_intro=True)
+        self.turns.append(turn)
+        return turn
 
     # ---------- 狀態轉換（每個方法最多呼叫一次 LLM，由 App 在按鈕或送出時呼叫一次）----------
 
@@ -211,7 +249,8 @@ class InterviewSession:
                 hint=self.hints.get(kind, ""),
                 pools=self.profile.pools,
                 advisor_text=self.advisor_text,
-                search_fn=self.search_fn(),
+                search_fn=self.search_fn(kind),
+                domain_private=self.domain_private,
             )
             self._log_anchor(index, anchor)
             kwargs = self._reserve_call("ask", index)
@@ -233,13 +272,13 @@ class InterviewSession:
         turn.answer = answer
         if evaluator.is_blank_answer(answer):
             turn.skipped = True
-            self._event("skip", f"第 {turn.index + 1} 題沒有實際回答，由程式判斷不評分，沒有呼叫模型")
+            self._event("skip", f"{self.label(turn)}沒有實際回答，由程式判斷不評分，沒有呼叫模型")
             return turn
         kwargs = self._reserve_call("evaluate", turn.index)
         turn.score = evaluator.evaluate(turn.planned.question, answer, self.chunk_by_id, **kwargs)
         self._event(
             "score",
-            f"第 {turn.index + 1} 題評分：具體 {turn.score.specificity}／切題 {turn.score.relevance}"
+            f"{self.label(turn)}評分：具體 {turn.score.specificity}／切題 {turn.score.relevance}"
             f"／條理 {turn.score.structure}，平均 {turn.score.average()}",
         )
         if self.wants_followup:
@@ -270,6 +309,10 @@ class InterviewSession:
 
     # ---------- 活動面板用的紀錄 ----------
 
+    @staticmethod
+    def label(turn: Turn) -> str:
+        return "自我介紹" if turn.is_intro else f"第 {turn.index + 1} 題"
+
     def _log_anchor(self, index: int, anchor: planner.Anchor) -> None:
         label = profiles.KIND_LABELS[anchor.kind]
         text = f"第 {index + 1} 題：規劃抽到「{profiles.KIND_LABELS[anchor.planned_kind]}」"
@@ -294,9 +337,9 @@ class InterviewSession:
             chunk_ids=anchor.chunk_ids,
             note=anchor.note,
             **(
-                {"anchor": anchor.text}
-                if anchor.kind not in ("advisor_fit", *planner.RETRIEVAL_KINDS)
-                else {"anchor_chars": len(anchor.text)}
+                {"anchor_chars": len(anchor.text)}  # 私人內容（教授文字、成績單課名）與檢索關鍵字只記字數
+                if anchor.private or anchor.kind in ("advisor_fit", *planner.RETRIEVAL_KINDS)
+                else {"anchor": anchor.text}
             ),
         )
 
@@ -346,7 +389,8 @@ class InterviewSession:
             "tokens": {"input": self.input_tokens, "output": self.output_tokens},
             "turns": [
                 {
-                    "number": t.index + 1,
+                    "number": None if t.is_intro else t.index + 1,  # 自我介紹不編號
+                    "intro": t.is_intro,  # 自我介紹不算在題數與整體平均裡
                     "followup": t.is_followup,
                     "kind": t.planned.kind,
                     "planned_kind": t.planned.planned_kind,
@@ -378,7 +422,10 @@ class InterviewSession:
         ]
         for t in e["turns"]:
             kind = profiles.KIND_LABELS[t["kind"]]
-            title = f"第 {t['number']} 題" + ("（追問）" if t["followup"] else "") + f"　[{kind}]"
+            if t["intro"]:
+                title = "自我介紹（不計入題數與整體平均）"
+            else:
+                title = f"第 {t['number']} 題" + ("（追問）" if t["followup"] else "") + f"　[{kind}]"
             lines += [f"## {title}", "", f"**面試官**：{t['question']}", ""]
             if t["skipped"]:
                 lines += [f"**我的回答**：{t['answer'] or '（空白）'}（沒有實際回答，不評分）", ""]

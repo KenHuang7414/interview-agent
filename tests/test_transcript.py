@@ -14,6 +14,7 @@ from interview_agent.session import InterviewSession
 from interview_agent.transcript import (
     AttemptLimitReached,
     CourseRow,
+    CourseLevel,
     RelevanceResult,
     Term,
     Transcript,
@@ -121,16 +122,72 @@ def test_sort_is_by_grade_ascending_with_p_and_missing_last_and_ties_by_term():
     assert ordered == ["丙", "己", "甲", "丁", "乙", "戊"]  # 60, 70, 85(A), 85(B), P, 空白（P 與空白依學期順序）
 
 
-def test_excluded_category_marks_are_a_constant_and_default_to_tong_ti_lao():
-    assert transcript.EXCLUDED_CATEGORIES == frozenset({"通", "體", "勞"})
+def test_excluded_category_marks_are_a_constant_and_default_to_ti_and_lao_only():
+    assert transcript.EXCLUDED_CATEGORIES == frozenset({"體", "勞"})
     names = [r.name for r in transcript.candidate_rows(two_terms())]
-    assert "體育(一)" not in names and "服務學習" not in names  # 體、通
-    assert names == ["機器學習概論", "資料結構", "微積分", "作業系統"]
+    assert "體育(一)" not in names  # 體：預設排除
+    assert names == ["機器學習概論", "資料結構", "服務學習", "微積分", "作業系統"]  # 通識（通）不再被規則排除
+
+
+def tong_transcript():
+    """通識（通）標記的課裡有技術課，另有體、勞，和一般的必修選修。"""
+    return Transcript(terms=[term("113-1", [
+        course("機器學習", 3, "90", "通"),
+        course("Python 程式設計", 3, "88", "通"),
+        course("大一英文", 2, "75", "通"),
+        course("國文", 2, "80", "通"),
+        course("體育(二)", 1, "85", "體"),
+        course("勞作教育", 0, "P", "勞"),
+        course("線性代數", 3, "70", "必"),
+    ])])
+
+
+def test_technical_courses_marked_tong_are_judged_instead_of_excluded():
+    t = tong_transcript()
+    names = [r.name for r in transcript.candidate_rows(t)]
+    assert names == ["機器學習", "Python 程式設計", "大一英文", "國文", "線性代數"]  # 通識課全部進入判斷
+    assert "體育(二)" not in names and "勞作教育" not in names  # 體、勞仍然被排除
+
+
+def test_tong_courses_are_sent_to_the_relevance_call_but_ti_and_lao_are_not(monkeypatch):
+    fake = RecordingLLM(relevance={1: "高", 2: "高", 3: "低", 4: "低", 5: "中"})  # 機器學習、Python 高；線性代數中；英文、國文低
+    monkeypatch.setattr(llm, "ask", fake)
+    t = tong_transcript()
+    levels = transcript.find_relevant(t, "資訊工程")
+    sent = fake.calls[0]["user"]
+    for name in ("機器學習", "Python 程式設計", "大一英文", "國文", "線性代數"):
+        assert name in sent
+    assert "體育(二)" not in sent and "勞作教育" not in sent
+    by_id = {r.id: r.name for r in transcript.rows(t)}
+    named = {by_id[i]: lv for i, lv in levels.items()}
+    assert named["機器學習"] == "高" and named["Python 程式設計"] == "高" and named["線性代數"] == "中"  # 通識的技術課被判為相關
+    assert named["大一英文"] == "低" and named["國文"] == "低"
+    assert named["體育(二)"] == "低" and named["勞作教育"] == "低"  # 體、勞沒送出去判斷，直接是低
+
+
+def test_relevance_prompt_states_the_three_level_standard():
+    p = transcript.RELEVANCE_SYSTEM
+    assert "有多大可能針對這門課問技術或專業問題" in p
+    assert "- 高：目標系所的核心專業課，面試官很可能問" in p
+    for must in ("微積分", "線性代數", "機率", "離散數學"):
+        assert must in p.split("- 低：")[0]  # 基礎或邊緣相關，在「中」的說明裡
+    low = p.split("- 低：")[1].split("硬性規定")[0]
+    for must in ("國文", "外語", "體育", "服務學習", "人文", "社會", "一般通識"):
+        assert must in low  # 不太可能被問
+    assert "外語、國文，以及人文社會類通識，一律判為「低」" in p  # 明確要求
+    assert "邊界情況偏向「低」" in p and "機器學習" in p  # 通識裡的技術課仍依相關性判斷
 
 
 def test_star_flag_is_kept_as_is():
     rs = {r.name: r.star for r in transcript.rows(two_terms())}
     assert rs["資料結構"] is True and rs["機器學習概論"] is False
+
+
+def levels_result(spec) -> RelevanceResult:
+    """spec：編號清單（都判「高」）、{編號: 級別} 字典，或 CourseLevel 清單。清單裡沒提到的課不回報。"""
+    if isinstance(spec, dict):
+        return RelevanceResult(levels=[CourseLevel(number=n, level=lv) for n, lv in spec.items()])
+    return RelevanceResult(levels=[x if isinstance(x, CourseLevel) else CourseLevel(number=x, level="高") for x in (spec or [])])
 
 
 class RecordingLLM:
@@ -145,7 +202,7 @@ class RecordingLLM:
         if self.boom:
             raise self.boom
         if model_cls is RelevanceResult:
-            return RelevanceResult(relevant_numbers=self.relevance)
+            return levels_result(self.relevance)
         if model_cls is Transcript:
             return self.transcript_obj
         raise AssertionError(model_cls)
@@ -155,21 +212,72 @@ def test_relevance_sends_only_candidate_names_and_target_and_validates_numbers(m
     fake = RecordingLLM(relevance=[1, 3, 3, 0, 99, -2])  # 重複、0、超出範圍的編號都要被丟掉
     monkeypatch.setattr(llm, "ask", fake)
     t = two_terms()
-    ids = transcript.find_relevant(t, "資訊工程")
+    levels = transcript.find_relevant(t, "資訊工程")
     sent = fake.calls[0]["user"]
     assert "資訊工程" in sent and "機器學習概論" in sent and "作業系統" in sent
-    assert "體育(一)" not in sent and "服務學習" not in sent  # 排除的類別不送
+    assert "體育(一)" not in sent  # 體：排除的類別不送
+    assert "服務學習" in sent  # 通識（通）會送去判斷
     assert "80" not in sent and "113-1" not in sent  # 不送成績與學期
     assert fake.calls[0].get("pdf") is None and fake.calls[0]["log_text"] is False
     cands = transcript.candidate_rows(t)
-    assert ids == {cands[0].id, cands[2].id}
+    assert {i for i, lv in levels.items() if lv == "高"} == {cands[0].id, cands[2].id}
+    assert len(levels) == 6 and set(levels.values()) == {"高", "低"}  # 其餘（含沒被提到的、被丟掉的編號）都是低
 
 
-def test_relevance_without_target_makes_no_call_and_keeps_all_candidates(monkeypatch):
+def test_relevance_without_target_makes_no_call(monkeypatch):
     fake = RecordingLLM()
     monkeypatch.setattr(llm, "ask", fake)
-    ids = transcript.find_relevant(two_terms(), "   ")
-    assert fake.calls == [] and len(ids) == 4
+    with pytest.raises(transcript.TargetRequired):
+        transcript.find_relevant(two_terms(), "   ")
+    assert fake.calls == []
+
+
+def test_store_refuses_to_judge_without_a_target_and_counts_nothing(monkeypatch):
+    fake = RecordingLLM(transcript_obj=two_terms(), relevance=[1])
+    monkeypatch.setattr(llm, "ask", fake)
+    store = TranscriptStore(trace_file=None)
+    store.extract("k", pdf=b"x")
+    for blank in ("", "   ", "\n"):
+        with pytest.raises(transcript.TargetRequired) as info:
+            store.relevant("k", blank)
+        assert "請先填目標系所" in str(info.value)
+    assert [c["agent"] for c in fake.calls] == ["transcript_extract"] and store.relevance_attempts == 0  # 沒有呼叫、不算次數
+    assert store.cached_relevance("k", "") is None
+
+
+def test_relevance_cache_is_keyed_by_transcript_hash_and_target(monkeypatch):
+    fake = RecordingLLM(transcript_obj=two_terms(), relevance=[1])
+    monkeypatch.setattr(llm, "ask", fake)
+    store = TranscriptStore(trace_file=None)
+    store.extract("hash-A", pdf=b"a")
+    store.extract("hash-B", pdf=b"b")
+    rel_calls = lambda: [c["agent"] for c in fake.calls].count("transcript_relevance")  # noqa: E731
+
+    first = store.relevant("hash-A", "資訊工程")
+    assert store.relevant("hash-A", "資訊工程") is first and store.relevant("hash-A", "  資訊工程  ") is first
+    assert rel_calls() == 1 and store.relevance_attempts == 1  # 同鍵：用快取，不再呼叫
+    store.relevant("hash-A", "電機工程")  # 同成績單、不同系所：新的一次
+    assert rel_calls() == 2
+    store.relevant("hash-B", "資訊工程")  # 不同成績單、同系所：新的一次
+    assert rel_calls() == 3 and store.relevance_attempts == 3
+    assert set(store.relevance_cache) == {("hash-A", "資訊工程"), ("hash-A", "電機工程"), ("hash-B", "資訊工程")}
+    assert store.cached_relevance("hash-A", " 資訊工程 ") is first
+    assert store.cached_relevance("hash-A", "數學") is None
+
+
+def test_relevance_calls_count_toward_the_cap_but_cached_ones_do_not(monkeypatch):
+    fake = RecordingLLM(transcript_obj=two_terms(), relevance=[1])
+    monkeypatch.setattr(llm, "ask", fake)
+    store = TranscriptStore(trace_file=None)
+    assert store.max_relevance_attempts == 5
+    store.extract("k", pdf=b"x")
+    for i in range(5):
+        store.relevant("k", f"系所{i}")
+        store.relevant("k", f"系所{i}")  # 快取：不算
+    assert store.relevance_attempts == 5
+    with pytest.raises(AttemptLimitReached):
+        store.relevant("k", "第六個系所")
+    assert store.relevant("k", "系所0") is not None  # 已經標過的仍然可以取用
 
 
 # ---------- 抽取與錯誤訊息 ----------
@@ -268,7 +376,7 @@ def test_relevance_is_cached_per_target_and_capped(monkeypatch):
 
 
 def test_trace_has_only_numbers_and_no_course_names(monkeypatch, tmp_path):
-    monkeypatch.setattr(llm, "ask", RecordingLLM(transcript_obj=two_terms(), relevance=[1, 2]))
+    monkeypatch.setattr(llm, "ask", RecordingLLM(transcript_obj=two_terms(), relevance={1: "高", 2: "中", 3: "低"}))
     trace = tmp_path / "app.jsonl"
     store = TranscriptStore(trace_file=trace)
     store.extract("k", pdf=b"x")
@@ -277,7 +385,8 @@ def test_trace_has_only_numbers_and_no_course_names(monkeypatch, tmp_path):
     records = [json.loads(line) for line in raw.splitlines()]
     assert [r["event"] for r in records] == ["extract", "relevance"]
     assert records[0]["terms"] == 2 and records[0]["courses"] == 6 and records[0]["warnings"] == 0
-    assert records[1]["courses"] == 4 and records[1]["relevant"] == 2
+    r = records[1]
+    assert r["courses"] == 5 and (r["high"], r["mid"], r["low"]) == (1, 1, 4) and r["loose"] == 0  # 候選課 5 門；低包含沒提到的與體育
     for r in records:
         strings = {k: v for k, v in r.items() if isinstance(v, str)}
         assert set(strings) <= {"time", "agent", "event"}, strings

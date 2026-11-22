@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -17,8 +18,9 @@ from . import config, llm, tracing
 SYSTEM = (config.PROMPT_DIR / "transcript.md").read_text(encoding="utf-8")
 RELEVANCE_SYSTEM = (config.PROMPT_DIR / "transcript_relevance.md").read_text(encoding="utf-8")
 
-# 類別標記是這些的課預設排除（通識、體育、勞作）。放常數，要調整只改這裡。
-EXCLUDED_CATEGORIES = frozenset({"通", "體", "勞"})
+# 類別標記是這些的課預設排除（體育、勞作）。放常數，要調整只改這裡。
+# 「通」（通識）不在裡面：通識裡有機器學習、程式設計這類技術課，要和其他課一起交給相關性判斷。
+EXCLUDED_CATEGORIES = frozenset({"體", "勞"})
 PASS_GRADE = "P"
 CREDITS_RANGE = (0.0, 6.0)
 GRADE_RANGE = (0.0, 100.0)
@@ -49,8 +51,19 @@ class Transcript(BaseModel):
     terms: list[Term]
 
 
+LEVEL_HIGH, LEVEL_MID, LEVEL_LOW = "高", "中", "低"
+LEVELS = (LEVEL_HIGH, LEVEL_MID, LEVEL_LOW)
+DEFAULT_INCLUDED_LEVELS = frozenset({LEVEL_HIGH, LEVEL_MID})  # 相關度為高或中的課預設勾選
+LOOSE_SHARE = 0.8  # 超過這個比例的課程被判為高或中，視為判斷過鬆
+
+
+class CourseLevel(BaseModel):
+    number: int = Field(description="清單裡的課程編號")
+    level: Literal["高", "中", "低"] = Field(description="這門課被口試委員問到的可能性：高、中或低")
+
+
 class RelevanceResult(BaseModel):
-    relevant_numbers: list[int] = Field(description="與目標系所直接相關的課程編號，只能填清單裡有的編號")
+    levels: list[CourseLevel] = Field(description="清單裡每一門課各一筆")
 
 
 class TranscriptError(RuntimeError):
@@ -59,6 +72,10 @@ class TranscriptError(RuntimeError):
 
 class AttemptLimitReached(RuntimeError):
     """這個瀏覽器 session 的嘗試次數用完了。"""
+
+
+class TargetRequired(ValueError):
+    """沒有目標系所就不能判斷相關科目（不呼叫 API）。"""
 
 
 # ---------- 程式驗證（純函式，可離線測試）----------
@@ -230,22 +247,81 @@ def extract(*, pdf: bytes | None = None, text: str | None = None, on_usage=None,
         raise TranscriptError(_safe_message("成績單抽取失敗", e)) from None
 
 
-def find_relevant(t: Transcript, target: str, *, on_usage=None, trace_file: Path | None = None) -> set[str]:
-    """只送課名清單與目標系所（不送圖片、不送成績），回傳相關課程的 row id。回傳的編號由程式檢查。"""
+def parse_levels(result: RelevanceResult, count: int) -> dict[int, str]:
+    """模型回傳的編號與級別不能直接相信：編號必須在 1 到 count，級別必須是高／中／低。
+    重複編號取第一筆；清單裡沒被提到的課（編號 → 沒有結果）由呼叫端當作「低」。"""
+    parsed: dict[int, str] = {}
+    for item in result.levels:
+        if 1 <= item.number <= count and item.level in LEVELS and item.number not in parsed:
+            parsed[item.number] = item.level
+    return parsed
+
+
+def find_relevant(t: Transcript, target: str, *, on_usage=None, trace_file: Path | None = None) -> dict[str, str]:
+    """只送課名清單與目標系所（不送圖片、不送成績），回傳每門課的相關度 {row id: 高／中／低}。
+
+    類別標記屬於預設排除集合（體、勞）的課不送、不判斷，直接標「低」；
+    模型沒提到的課也標「低」（邊界情況偏向不相關）。沒有目標系所時不呼叫。
+    """
+    if not target.strip():
+        raise TargetRequired("請先填目標系所")
+    levels = {r.id: LEVEL_LOW for r in rows(t) if r.excluded_by_category}
     candidates = candidate_rows(t)
-    if not candidates or not target.strip():
-        return {r.id for r in candidates}
+    if not candidates:
+        return levels
     numbered = "\n".join(f"{i}. {r.name}" for i, r in enumerate(candidates, start=1))
     user = f"目標系所（資料）：{target.strip()}\n\n課名清單（資料）：\n{numbered}"
     try:
         result = llm.ask(
             "transcript_relevance", RelevanceResult, RELEVANCE_SYSTEM, user,
-            max_tokens=1500, log_text=False, trace_file=trace_file, on_usage=on_usage,
+            max_tokens=3000, log_text=False, trace_file=trace_file, on_usage=on_usage,
         )
     except Exception as e:
         raise TranscriptError(_safe_message("標出相關科目失敗", e)) from None
-    valid = {n for n in result.relevant_numbers if 1 <= n <= len(candidates)}  # 模型給的編號不能直接相信
-    return {candidates[n - 1].id for n in valid}
+    parsed = parse_levels(result, len(candidates))
+    for i, r in enumerate(candidates, start=1):
+        levels[r.id] = parsed.get(i, LEVEL_LOW)
+    return levels
+
+
+# ---------- 相關度、預設勾選、過鬆警告（純函式）----------
+
+
+def row_level(r: Row, levels: dict[str, str] | None) -> str | None:
+    """這門課的相關度。體、勞直接是「低」；還沒判斷過的課回傳 None（畫面顯示「—」）。"""
+    if r.excluded_by_category:
+        return LEVEL_LOW
+    if levels is None:
+        return None
+    return levels.get(r.id, LEVEL_LOW)
+
+
+def default_include(r: Row, levels: dict[str, str] | None) -> bool:
+    """預設勾選：相關度為高或中；低以及體、勞不勾。還沒判斷過時，除了體、勞之外全部預設勾選。"""
+    if r.excluded_by_category:
+        return False
+    level = row_level(r, levels)
+    return True if level is None else level in DEFAULT_INCLUDED_LEVELS
+
+
+def selection(rows_: list[Row], levels: dict[str, str] | None, overrides: dict[str, bool]) -> dict[str, bool]:
+    """每門課目前是否納入：使用者手動改過的用手動的，其餘用預設。"""
+    return {r.id: overrides.get(r.id, default_include(r, levels)) for r in rows_}
+
+
+def overrides_from(rows_: list[Row], levels: dict[str, str] | None, includes: dict[str, bool]) -> dict[str, bool]:
+    """只記和預設不同的勾選（使用者手動改過的）。之後預設變了（例如剛判斷完相關度），沒改過的課會跟著新預設。"""
+    return {r.id: includes[r.id] for r in rows_ if r.id in includes and includes[r.id] != default_include(r, levels)}
+
+
+def count_levels(levels: dict[str, str]) -> dict[str, int]:
+    return {lv: sum(1 for v in levels.values() if v == lv) for lv in LEVELS}
+
+
+def loose_judgement(levels: dict[str, str], total: int) -> tuple[int, bool]:
+    """(被判為高或中的課數, 是否過鬆)。超過 LOOSE_SHARE（八成）的課程被判高或中就視為過鬆。"""
+    hm = sum(1 for v in levels.values() if v in DEFAULT_INCLUDED_LEVELS)
+    return hm, total > 0 and hm / total > LOOSE_SHARE
 
 
 # ---------- 每個瀏覽器 session 一個：以內容雜湊快取，並限制嘗試次數 ----------
@@ -259,7 +335,6 @@ def content_key(data: bytes | str) -> str:
 @dataclass
 class Entry:
     transcript: Transcript
-    relevance: dict[str, set[str]] = field(default_factory=dict)  # 目標系所 → 相關課程 row id
     input_tokens: int = 0
     output_tokens: int = 0
 
@@ -275,11 +350,17 @@ class TranscriptStore:
         self.max_relevance_attempts = max_relevance_attempts
         self.trace_file = trace_file
         self.entries: dict[str, Entry] = {}
+        # 相關性結果以（成績單雜湊, 目標系所）為鍵：同一份成績單、同一個系所只呼叫一次
+        self.relevance_cache: dict[tuple[str, str], dict[str, str]] = {}  # → {row id: 高／中／低}
         self.attempts = 0
         self.relevance_attempts = 0
 
     def get(self, key: str) -> Entry | None:
         return self.entries.get(key)
+
+    def cached_relevance(self, key: str, target: str) -> dict[str, str] | None:
+        """已經標過的結果；沒標過或目標系所是空的就回傳 None。不會呼叫 API。"""
+        return self.relevance_cache.get((key, target.strip()))
 
     def extract(self, key: str, *, pdf: bytes | None = None, text: str | None = None) -> Entry:
         """同一份內容（雜湊相同）只會呼叫一次 API，之後直接用快取，不算嘗試次數。"""
@@ -302,11 +383,14 @@ class TranscriptStore:
                     warnings=len(issues), input_tokens=usage["in"], output_tokens=usage["out"])
         return entry
 
-    def relevant(self, key: str, target: str) -> set[str]:
+    def relevant(self, key: str, target: str) -> dict[str, str]:
+        """判斷每門課與目標系所的相關度（高／中／低）。目標系所是空的不呼叫、不算次數；同樣的（雜湊, 系所）用快取，不算次數。"""
         entry = self.entries[key]
         target = target.strip()
-        if target in entry.relevance:
-            return entry.relevance[target]
+        if not target:
+            raise TargetRequired("請先填目標系所")
+        if (key, target) in self.relevance_cache:
+            return self.relevance_cache[(key, target)]
         if self.relevance_attempts >= self.max_relevance_attempts:
             raise AttemptLimitReached(f"相關科目已經標過 {self.relevance_attempts} 次，達到上限 {self.max_relevance_attempts} 次")
         self.relevance_attempts += 1
@@ -316,13 +400,15 @@ class TranscriptStore:
             usage["in"] += u["input_tokens"]
             usage["out"] += u["output_tokens"]
 
-        ids = find_relevant(entry.transcript, target, on_usage=on_usage, trace_file=self.trace_file)
-        entry.relevance[target] = ids
+        levels = find_relevant(entry.transcript, target, on_usage=on_usage, trace_file=self.trace_file)
+        self.relevance_cache[(key, target)] = levels
         entry.input_tokens += usage["in"]
         entry.output_tokens += usage["out"]
-        self._trace("relevance", courses=len(candidate_rows(entry.transcript)), relevant=len(ids),
-                    input_tokens=usage["in"], output_tokens=usage["out"])
-        return ids
+        n = count_levels(levels)
+        _, loose = loose_judgement(levels, len(levels))
+        self._trace("relevance", courses=len(candidate_rows(entry.transcript)), high=n[LEVEL_HIGH], mid=n[LEVEL_MID],
+                    low=n[LEVEL_LOW], loose=int(loose), input_tokens=usage["in"], output_tokens=usage["out"])
+        return levels
 
     def _trace(self, event: str, **numbers: int) -> None:
         """transcript 事件只記數字：學期數、課程數、相關課程數、驗證警告數、token 數。"""

@@ -13,144 +13,25 @@ import math
 import random
 from dataclasses import replace
 
+import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
-from interview_agent import availability, config, kb, materials, planner, profiles, timing, transcript
+from interview_agent import availability, config, kb, materials, planner, profiles, theme, timing, transcript
 from interview_agent.htmlutil import js_string
 from interview_agent.session import BudgetExceeded, InterviewSession, format_anchor_citation
 
-st.set_page_config(page_title="面試練習 Agent", page_icon="🎤", layout="wide")
+st.set_page_config(page_title="面試練習 Agent", page_icon="🎤", layout="wide", initial_sidebar_state="collapsed")
 
 PRIVACY_NOTICE = "上傳的內容會傳送到 Anthropic API 用來出題，請先去除身分證字號、電話、住址。"
-KIND_COLORS = {
-    "portfolio": "#00e5ff",
-    "research_plan": "#8ea2ff",
-    "advisor_fit": "#ff4fa3",
-    "domain": "#ffd166",
-    "problem_solving": "#5ef2a6",
-    "general": "#b8c0e6",
-    "intro": "#ffffff",
-}
 EVENT_ICONS = {
     "plan": "🗂️", "decision": "🎲", "retrieval": "🔎", "anchor": "📌", "check": "✅",
     "llm": "🤖", "score": "📝", "skip": "⏭️", "followup": "↪️", "budget": "⛔",
 }
 # 模擬模式在結果頁之前，活動面板只能列這些事件（呼叫次數與用量）；題型、錨點、檢索、引用檢查、評分都不能出現
 SIMULATION_VISIBLE_TAGS = {"llm", "budget"}
-
-CSS = """
-<style>
-:root {
-  --neon-cyan: #00e5ff;
-  --neon-pink: #ff4fa3;
-  --ink: #eef0ff;
-  --panel: rgba(18, 22, 66, 0.72);
-}
-.stApp, .stApp p, .stApp label, .stApp li, .stApp h1, .stApp h2, .stApp h3, .stApp h4,
-.stApp button, .stApp input, .stApp textarea, .stApp [data-testid="stMarkdownContainer"] {
-  font-family: "Noto Sans TC", "Microsoft JhengHei", "PingFang TC", "Heiti TC", "Segoe UI", system-ui, sans-serif;
-}
-/* 圖示是用字型畫的，不能被上面的中文字型蓋掉，否則會變成 arrow_right、upload 這種文字 */
-[data-testid="stIconMaterial"], .material-symbols-rounded, .material-icons {
-  font-family: "Material Symbols Rounded", "Material Icons" !important;
-}
-.stApp {
-  background: linear-gradient(135deg, #0a0e2e 0%, #1b1456 48%, #43186b 100%) fixed;
-  color: var(--ink);
-}
-[data-testid="stHeader"] { background: transparent; }
-[data-testid="stSidebar"] {
-  background: rgba(8, 10, 36, 0.78);
-  border-right: 1px solid rgba(0, 229, 255, 0.25);
-}
-h1, h2, h3 { letter-spacing: 0.02em; }
-.hero-title {
-  font-size: 2rem; font-weight: 800; margin: 0 0 .2rem 0;
-  background: linear-gradient(90deg, var(--neon-cyan), var(--neon-pink));
-  -webkit-background-clip: text; background-clip: text; color: transparent;
-}
-.hero-sub { color: #b9c0ee; margin-bottom: 1rem; }
-
-/* ===== 舞台 ===== */
-.avatar-wrap { text-align: center; padding-top: .5rem; }
-.avatar-emoji { font-size: 7.5rem; line-height: 1.1; filter: drop-shadow(0 0 18px rgba(0, 229, 255, .55)); }
-.avatar-img {
-  width: 100%; max-width: 260px; border-radius: 22px;
-  box-shadow: 0 0 28px rgba(0, 229, 255, .45), 0 0 60px rgba(255, 79, 163, .25);
-}
-.avatar-name { margin-top: .4rem; color: #cfd6ff; font-weight: 600; }
-.meta-row { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; margin-bottom: .6rem; }
-.pill {
-  display: inline-block; padding: .22rem .8rem; border-radius: 999px; font-size: .92rem; font-weight: 600;
-  border: 1px solid rgba(255, 255, 255, .25); background: rgba(255, 255, 255, .08);
-}
-.pill-progress { border-color: var(--neon-cyan); color: var(--neon-cyan); }
-.tag { border-width: 1.5px; border-style: solid; }
-.progress-track { height: 6px; border-radius: 6px; background: rgba(255, 255, 255, .12); margin-bottom: .9rem; }
-.progress-fill { height: 100%; border-radius: 6px; background: linear-gradient(90deg, var(--neon-cyan), var(--neon-pink)); }
-.dialog {
-  position: relative; padding: 1.5rem 1.6rem 1.3rem; margin-top: 1rem; border-radius: 20px;
-  background: var(--panel); backdrop-filter: blur(6px);
-  border: 1px solid rgba(0, 229, 255, .45);
-  box-shadow: 0 0 26px rgba(0, 229, 255, .22), 0 8px 30px rgba(0, 0, 0, .35);
-  animation-duration: .6s; animation-timing-function: ease-out; animation-fill-mode: both;
-}
-.dialog.fade0 { animation-name: fadeUp0; }
-.dialog.fade1 { animation-name: fadeUp1; }
-.nametag {
-  position: absolute; top: -14px; left: 22px; padding: .18rem 1rem; border-radius: 999px;
-  font-weight: 800; font-size: .95rem; color: #0b0e2c;
-  background: linear-gradient(90deg, var(--neon-cyan), var(--neon-pink));
-  box-shadow: 0 0 14px rgba(0, 229, 255, .5);
-}
-.q-text { font-size: 1.3rem; line-height: 1.75; color: #ffffff; }
-.q-reason { margin-top: .8rem; font-size: .88rem; color: #aab3e8; }
-.answer-box {
-  margin-top: .9rem; padding: .8rem 1rem; border-radius: 14px;
-  background: rgba(255, 79, 163, .10); border: 1px solid rgba(255, 79, 163, .4);
-}
-.answer-label { font-size: .85rem; color: #ff9cc8; font-weight: 700; margin-bottom: .2rem; }
-@keyframes fadeUp0 { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
-@keyframes fadeUp1 { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
-
-/* ===== 評分卡 ===== */
-.scorecard {
-  margin-top: 1.1rem; padding: 1.2rem 1.4rem; border-radius: 18px; background: var(--panel);
-  border: 1px solid rgba(255, 79, 163, .45); box-shadow: 0 0 22px rgba(255, 79, 163, .2);
-  animation: fadeUp0 .5s ease-out both;
-}
-.score-row { display: flex; align-items: center; gap: .8rem; margin: .45rem 0; }
-.score-label { width: 4.5rem; font-weight: 600; }
-.score-track { flex: 1; height: 14px; border-radius: 10px; background: rgba(255, 255, 255, .12); overflow: hidden; }
-.score-fill { height: 100%; border-radius: 10px; }
-.lv-high { background: linear-gradient(90deg, #00b8d4, var(--neon-cyan)); }
-.lv-mid { background: linear-gradient(90deg, #e0a800, #ffd166); }
-.lv-low { background: linear-gradient(90deg, #d81b73, var(--neon-pink)); }
-.score-num { width: 2.6rem; text-align: right; font-weight: 800; }
-.avg-big { font-size: 2.2rem; font-weight: 800; color: var(--neon-cyan); text-shadow: 0 0 14px rgba(0, 229, 255, .55); }
-.score-text { margin-top: .6rem; line-height: 1.7; }
-.score-text b { color: var(--neon-pink); }
-
-/* ===== 活動面板與結果 ===== */
-.event { font-size: .85rem; line-height: 1.55; padding: .3rem 0; border-bottom: 1px dashed rgba(255, 255, 255, .12); }
-.event-time { color: #8791d6; margin-right: .35rem; }
-.result-card {
-  margin: .5rem 0; padding: .8rem 1rem; border-radius: 14px; background: var(--panel);
-  border: 1px solid rgba(255, 255, 255, .15);
-}
-.stButton > button[kind="primary"], .stDownloadButton > button[kind="primary"] {
-  background: linear-gradient(90deg, #00b8d4, #ff4fa3); color: #0b0e2c; font-weight: 800; border: 0;
-  box-shadow: 0 0 16px rgba(0, 229, 255, .4);
-}
-@media (prefers-reduced-motion: reduce) {
-  .dialog, .scorecard { animation: none !important; }
-}
-</style>
-"""
-
 
 # ---------- 小工具 ----------
 
@@ -215,17 +96,48 @@ def keep_setup_alive() -> None:
             ss()[k] = ss()[k]
 
 
+SIDEBAR_COLLAPSE_JS = """<script>
+(function () {
+  var tries = 0;
+  function go() {
+    try {
+      var doc = window.parent.document;
+      var sidebar = doc.querySelector('[data-testid="stSidebar"]');
+      var button = doc.querySelector('[data-testid="stSidebarCollapseButton"] button');
+      if (sidebar && button && sidebar.getBoundingClientRect().width > 50) { button.click(); return; }
+    } catch (e) {}
+    if (++tries < 8) { setTimeout(go, 300); }
+  }
+  go();
+})();
+</script>"""
+
+
+def collapse_sidebar_once() -> None:
+    """Streamlit 會把「使用者展開過側邊欄」記在瀏覽器的 localStorage（stSidebarCollapsed-），下次開啟就是展開，
+    st.set_page_config 的 initial_sidebar_state 蓋不過它。每個新 session 的第一次執行，用一小段 JS 把它收回去；
+    之後使用者自己展開，就不會再被收合。"""
+    if ss().get("sidebar_collapsed_once"):
+        return
+    ss().sidebar_collapsed_once = True
+    if hasattr(st, "iframe"):
+        st.iframe(SIDEBAR_COLLAPSE_JS, height=1)
+    else:
+        components.html(SIDEBAR_COLLAPSE_JS, height=1)
+
+
 def clear_all() -> None:
     gen = ss().get("gen", 0) + 1
     ss().clear()
     ss().gen = gen
+    ss().sidebar_collapsed_once = True  # 「清除所有資料」按鈕在側邊欄裡：按完不要把使用者剛展開的側邊欄收起來
     ss().stage = "setup"
 
 
 def tag_html(kind: str) -> str:
-    color = KIND_COLORS[kind]
+    color = theme.KIND_COLORS[kind]
     return (
-        f'<span class="pill tag" style="color:{color};border-color:{color};background:{color}22">'
+        f'<span class="pill tag" style="color:{color};border-color:{color}">'
         f"{esc(profiles.KIND_LABELS[kind])}</span>"
     )
 
@@ -289,6 +201,7 @@ def start_interview() -> None:
         # 執行時才讀 config，測試才能把紀錄檔與呼叫上限換掉
         trace_file=config.APP_TRACE_FILE, max_calls=config.MAX_API_CALLS_PER_SESSION,
     )
+    ss().tx_base = {}  # 離開設定畫面：表格資料下次回來時用最新的勾選與修改重新建立
     ss().sess, ss().timing, ss().stage = sess, cfg["timing"], "interview"
     ss().pending_answer, ss().error, ss().budget_hit = None, None, False
     if cfg["intro"]:  # 固定開場：不呼叫模型出題
@@ -306,7 +219,7 @@ def uploaded(field_key: str, types: list[str], multiple: bool = True, help_text:
     """一個上傳欄位：檔案、沿用上一場的檔案、貼上文字備案。回傳 ([(檔名, bytes)], 貼上的文字)。"""
     label = materials.FIELD_LABELS[field_key]
     files = st.file_uploader(
-        f"上傳{label}（{'、'.join(types)}{'，可多檔' if multiple else ''}；只放記憶體，不存硬碟）",
+        "上傳 PDF" if types == ["pdf"] else f"上傳檔案（{'、'.join(types)}）",
         type=types, accept_multiple_files=multiple, help=help_text or None,
         key=key(f"upload_{field_key}", track=False),
     )
@@ -324,9 +237,17 @@ def uploaded(field_key: str, types: list[str], multiple: bool = True, help_text:
         st.caption("沿用上一場的檔案：" + "、".join(name for name, _ in payload))
         st.button("移除這些檔案", key=key(f"drop_{field_key}", track=False), on_click=drop_reuse, args=(field_key,))
     ss().setdefault("last_payloads", {})[field_key] = payload  # 「再來一場」時沿用
-    with st.expander(f"或貼上{label}的文字（備案；掃描檔 PDF 抽不出文字時用這個）"):
+    with st.expander("或貼上文字"):
+        st.caption("備案：掃描檔 PDF 抽不出文字時，把內容貼在這裡。" if field_key == materials.FIELD_TRANSCRIPT
+                   else "備案：不想上傳檔案，或 PDF 抽不出文字時，把內容貼在這裡。")
         pasted = st.text_area(f"貼上{label}", height=120, key=key(f"pasted_{field_key}"), label_visibility="collapsed")
     return payload, pasted
+
+
+def bump_table_version(h: str) -> None:
+    """表格要重新建立（按了三個按鈕之一、或剛判斷完相關度）：版本加一，下次用最新的勾選與修改重新烤進資料。"""
+    ver = ss().setdefault("tx_ver", {})
+    ver[h] = ver.get(h, 0) + 1
 
 
 def _num(value, default: float = 0.0) -> float:
@@ -343,26 +264,29 @@ def _grade_text(value) -> str:
     return str(value).strip()
 
 
-def render_transcript_section(target: str) -> dict:
-    """成績單：上傳 → 讀取（一次 API 呼叫，同一份內容只讀一次）→ 驗證警告 → 相關科目表格 → 確認。
-
-    回傳 {"pending": 已選好成績單但還沒確認, "items": 確認後的課程文字（沒確認是 None）, "reason": 停用開始按鈕的原因}。
-    """
-    store: transcript.TranscriptStore = ss().get("tx_store") or transcript.TranscriptStore(trace_file=config.APP_TRACE_FILE)
+def get_tx_store() -> transcript.TranscriptStore:
+    store = ss().get("tx_store") or transcript.TranscriptStore(trace_file=config.APP_TRACE_FILE)
     ss().tx_store = store
-    st.markdown("**成績單**（必要）")
-    st.caption("掃描檔 PDF 會用 Anthropic API 直接讀取。系統會要求忽略姓名與學號；課名、成績不會寫進紀錄。")
-    payload, pasted = uploaded(materials.FIELD_TRANSCRIPT, ["pdf"], multiple=False)
+    return store
+
+
+def transcript_upload(store: transcript.TranscriptStore):
+    """成績單欄位本體（放在 2×2 的格子裡）：上傳、貼上文字、讀取按鈕。
+
+    回傳選好的來源 (種類, 內容, 雜湊)；什麼都沒選回傳 None。成績單一份內容只讀一次（以雜湊快取）。
+    """
+    payload, pasted = uploaded(
+        materials.FIELD_TRANSCRIPT, ["pdf"], multiple=False,
+        help_text="掃描檔 PDF 會用 Anthropic API 直接讀取。系統會要求忽略姓名與學號；課名、成績不會寫進紀錄。",
+    )
     ss().tx_payload = payload
     if payload:
         kind, content, h = "pdf", payload[0][1], transcript.content_key(payload[0][1])
     elif pasted.strip():
         kind, content, h = "text", pasted, transcript.content_key(pasted)
     else:
-        return {"pending": False, "items": None, "reason": ""}
-
-    entry = store.get(h)
-    if entry is None:
+        return None
+    if store.get(h) is None:
         left = store.max_attempts - store.attempts
         st.info("已選好成績單，還沒有讀取。")
         if st.button(f"讀取成績單（還剩 {left} 次）", disabled=left <= 0, key=key("tx_read", track=False)):
@@ -375,66 +299,102 @@ def render_transcript_section(target: str) -> dict:
             st.rerun()
         if ss().get("tx_error"):
             st.error(ss().tx_error)
-        return {"pending": True, "items": None, "reason": "已選好成績單但還沒有讀取並確認"}
+    return kind, content, h
 
+
+def render_transcript_section(target: str, store: transcript.TranscriptStore, h: str) -> dict:
+    """成績單讀取之後的確認區（全寬）：相關度判斷 → 驗證警告 → 單一課程表格 → 確認。
+
+    回傳 {"pending": 已選好成績單但還沒確認, "items": 確認後的課程文字（沒確認是 None）, "reason": 停用開始按鈕的原因}。
+    """
+    entry = store.get(h)
     t = entry.transcript
     all_rows = transcript.rows(t)
-    cand_ids = {r.id for r in transcript.candidate_rows(t)}
-    rel = entry.relevance.get(target.strip()) if target.strip() else None
-    relevant_ids = rel if rel is not None else cand_ids
-    c1, c2 = st.columns([3, 2])
+    levels = store.cached_relevance(h, target)  # 沒判斷過是 None
     left = store.max_relevance_attempts - store.relevance_attempts
-    with c2:
-        st.write("")
-        if st.button("標出相關科目", disabled=not target.strip() or left <= 0, key=key("tx_rel", track=False),
-                     help=f"只送課名清單與目標系所（不送圖片與成績）；這個瀏覽器還剩 {left} 次"):
-            try:
-                with st.spinner("正在標出相關科目…"):
-                    store.relevant(h, target)
-                ss().tx_error = None
-            except (transcript.TranscriptError, transcript.AttemptLimitReached) as e:
-                ss().tx_error = str(e)
-            st.rerun()
+    no_target = not target.strip()
+    if st.button("標出相關科目", disabled=no_target or left <= 0, key=key("tx_rel", track=False),
+                 help=f"只送課名清單與目標系所（不送圖片與成績）；這個瀏覽器還剩 {left} 次"):
+        try:
+            with st.spinner("正在標出相關科目…"):
+                store.relevant(h, target)
+            ss().tx_error = None
+            bump_table_version(h)  # 預設勾選變了：表格重新建立（手動改過的勾選保留）
+        except (transcript.TranscriptError, transcript.AttemptLimitReached, transcript.TargetRequired) as e:
+            ss().tx_error = str(e)
+        st.rerun()
+    if no_target:
+        st.caption("請先填目標系所，才能標出相關科目。")
     if ss().get("tx_error"):
         st.error(ss().tx_error)
-    if rel is None:
-        st.caption("還沒有標出相關科目：先列出類別標記不是「通、體、勞」的所有課。填好「目標系所」後按「標出相關科目」。")
+    if levels is None:
+        st.caption("還沒有判斷相關度：除了類別標記為「" + "、".join(sorted(transcript.EXCLUDED_CATEGORIES))
+                   + "」的課，其餘預設全部納入。填好「目標系所」後按「標出相關科目」。")
 
+    # ---- 勾選狀態：只記「和預設不同」的手動勾選；學分與成績的修改另外記；都存在 session_state，重跑不會掉 ----
+    overrides_all = ss().setdefault("tx_over", {})
+    vals_all = ss().setdefault("tx_vals", {})
+    overrides = overrides_all.setdefault(h, {})
+    vals = vals_all.setdefault(h, {})
+    order_rows = transcript.sort_rows(all_rows)  # 排序只依「抽取出來的」成績，載入時決定一次；勾選與修改都不會讓列跳動
+
+    box = st.container()
+    b1, b2, b3 = box.columns(3)
+    if b1.button("全部勾選", key=key("tx_all", track=False)):
+        overrides_all[h] = {r.id: True for r in all_rows}
+        bump_table_version(h)
+        st.rerun()
+    if b2.button("全部取消", key=key("tx_none", track=False)):
+        overrides_all[h] = {r.id: False for r in all_rows}
+        bump_table_version(h)
+        st.rerun()
+    if b3.button("恢復預設", key=key("tx_reset", track=False), help="勾選回到「相關度為高或中才勾」的預設（學分與成績的修改保留）"):
+        overrides_all[h] = {}
+        bump_table_version(h)
+        st.rerun()
+    count_box = box.container()
     warn_box = st.container()
-    rel_sig = transcript.content_key(",".join(sorted(relevant_ids)))[:8]
-    edits_all = ss().setdefault("tx_edits", {})
-    edits = edits_all.get((h, rel_sig), {})
 
-    def frame(rows_, default_include: bool) -> pd.DataFrame:
+    version = ss().setdefault("tx_ver", {}).get(h, 0)
+    base_all = ss().setdefault("tx_base", {})
+    base = base_all.get((h, version))
+    if base is None:  # 這個版本的表格第一次建立：把目前的勾選與修改烤進去，之後同一個版本的資料不再變動
+        includes = transcript.selection(order_rows, levels, overrides)
         data = []
-        for r in rows_:
-            inc, credits, grade = edits.get(r.id, (default_include, r.credits, r.grade))
-            data.append({"_id": r.id, "納入": inc, "學期": r.term, "課名": r.name, "學分": credits, "成績": grade})
-        return pd.DataFrame(data, columns=["_id", "納入", "學期", "課名", "學分", "成績"])
+        for r in order_rows:
+            credits, grade = vals.get(r.id, (r.credits, r.grade))
+            lv = transcript.row_level(r, levels)
+            data.append({"_id": r.id, "納入": includes[r.id], "學期": r.term, "課名": r.name,
+                         "學分": credits, "成績": grade, "相關度": lv if lv else "—"})
+        base = pd.DataFrame(data, columns=["_id", "納入", "學期", "課名", "學分", "成績", "相關度"])
+        base_all[(h, version)] = base
 
-    config_cols = {
-        "納入": st.column_config.CheckboxColumn("納入", help="納入的課會成為專業知識題的依據"),
-        "學分": st.column_config.NumberColumn("學分", step=0.5),
-        "成績": st.column_config.TextColumn("成績", help="數字（0 到 100）或 P"),
-    }
-    order = ["納入", "學期", "課名", "學分", "成績"]
-    main_rows = transcript.sort_rows([r for r in all_rows if r.id in relevant_ids])
-    rest_rows = transcript.sort_rows([r for r in all_rows if r.id not in relevant_ids])
-    st.markdown(f"**相關科目**（成績由低到高；P 與沒有成績的排最後）共 {len(main_rows)} 門")
-    main_edit = st.data_editor(
-        frame(main_rows, True), key=key(f"tx_main_{h[:8]}_{rel_sig}", track=False), hide_index=True,
-        column_order=order, column_config=config_cols, disabled=["學期", "課名"], num_rows="fixed",
+    edited_df = st.data_editor(
+        base, key=key(f"tx_{h[:8]}_{version}", track=False), hide_index=True,
+        column_order=["納入", "學期", "課名", "學分", "成績", "相關度"],
+        column_config={
+            "納入": st.column_config.CheckboxColumn("納入", help="納入的課會成為專業知識題的依據；任何一門都可以自由勾選"),
+            "學分": st.column_config.NumberColumn("學分", step=0.5),
+            "成績": st.column_config.TextColumn("成績", help="數字（0 到 100）或 P"),
+            "相關度": st.column_config.TextColumn("相關度", help="高／中／低（唯讀）。體、勞直接是低。"),
+        },
+        disabled=["學期", "課名", "相關度"], num_rows="fixed",
+        row_height=theme.TABLE_ROW_HEIGHT, height=min(theme.TABLE_ROW_HEIGHT * (len(base) + 1) + 8, 780),
     )
-    with st.expander(f"全部課程（其餘 {len(rest_rows)} 門，可以把課加回來）"):
-        rest_edit = st.data_editor(
-            frame(rest_rows, False), key=key(f"tx_rest_{h[:8]}_{rel_sig}", track=False), hide_index=True,
-            column_order=order, column_config=config_cols, disabled=["學期", "課名"], num_rows="fixed",
-        )
     current = {}
-    for df in (main_edit, rest_edit):
-        for rec in df.to_dict("records"):
-            current[rec["_id"]] = (bool(rec["納入"]), _num(rec["學分"]), _grade_text(rec["成績"]))
-    edits_all[(h, rel_sig)] = current
+    for rec in edited_df.to_dict("records"):
+        current[rec["_id"]] = (bool(rec["納入"]), _num(rec["學分"]), _grade_text(rec["成績"]))
+    ss().tx_include = {**ss().get("tx_include", {}), h: {i: c[0] for i, c in current.items()}}
+    overrides_all[h] = transcript.overrides_from(all_rows, levels, {i: c[0] for i, c in current.items()})
+    vals_all[h] = {r.id: (current[r.id][1], current[r.id][2]) for r in all_rows
+                   if (current[r.id][1], current[r.id][2]) != (r.credits, r.grade)}
+
+    n_in, n_all = sum(1 for c in current.values() if c[0]), len(current)
+    with count_box:
+        st.markdown(f"已納入 **{n_in} / 共 {n_all}** 門")
+        if levels is not None:
+            n = transcript.count_levels(levels)
+            st.caption(f"相關度：高 {n['高']} 門、中 {n['中']} 門、低 {n['低']} 門")
 
     # 用「改過之後的」學分與成績重新驗證；不一致只警告，不擋住流程
     edited = t.model_copy(deep=True)
@@ -444,6 +404,11 @@ def render_transcript_section(target: str) -> dict:
         edited.terms[r.term_index].courses[r.course_index].grade = grade
     checks, issues = transcript.check_transcript(edited)
     with warn_box:
+        if levels is not None:
+            hm, loose = transcript.loose_judgement(levels, len(all_rows))
+            if loose:  # 只顯示數字
+                st.warning(f"相關度判斷可能過鬆：{hm} / {len(all_rows)} 門被判為高或中（{hm * 100 // len(all_rows)}%，"
+                           f"超過 {int(transcript.LOOSE_SHARE * 100)}%）。請自己檢查勾選。")
         if issues:
             st.warning("成績單驗證有不一致，請對照原件修正下面表格裡的學分或成績：\n\n" + "\n".join(f"- {i.message}" for i in issues))
         elif any(c.credits_ok is not None or c.average_ok is not None for c in checks):
@@ -456,28 +421,42 @@ def render_transcript_section(target: str) -> dict:
     if valid:
         st.success(f"已確認：{len(confirmed['items'])} 門課會成為專業知識題的依據。再改表格就需要重新確認。")
         return {"pending": False, "items": confirmed["items"], "reason": ""}
-    if st.button(f"✅ 確認這 {len(selected)} 門課", type="primary", key=key("tx_confirm", track=False)):
-        ss().tx_confirmed = {"hash": h, "sig": sig, "items": transcript.domain_items(selected)}
+    if st.button(f"✅ 確認這 {len(selected)} 門課", type="primary", key=key("tx_confirm", track=False), width="stretch"):
+        ss().tx_confirmed = {"hash": h, "sig": sig, "items": transcript.domain_items(selected)}  # 只有已納入的課
         st.rerun()
     return {"pending": True, "items": None, "reason": "成績單還沒有確認：請檢查表格後按「確認」，或移除成績單"}
 
 
+def section_title(title: str, hint: str = "") -> None:
+    """區塊標題：置中、下方細分隔線。表單內容仍靠左。"""
+    html_block(f'<div class="section-title">{esc(title)}</div>' + (f'<div class="section-hint">{esc(hint)}</div>' if hint else ""))
+
+
+def sub_title(text: str) -> None:
+    html_block(f'<div class="sub-title">{esc(text)}</div>')
+
+
+def field_header(name: str, required: bool, purpose: str) -> None:
+    """上傳欄位的標題：欄位名稱、必要或可選、用途。"""
+    badge = '<span class="badge badge-required">必要</span>' if required else '<span class="badge badge-optional">可選</span>'
+    html_block(f'<div class="field-head"><span class="field-name">{esc(name)}</span>{badge}</div>'
+               f'<div class="field-purpose">{esc(purpose)}</div>')
+
+
 def render_setup() -> None:
     html_block('<div class="hero-title">🎤 面試練習 Agent</div>'
-               '<div class="hero-sub">先選面試風格：每一題的類別與主題由程式依比重決定，LLM 只負責把題目寫出來。</div>')
-    t1, t2 = st.columns(2)
-    simulation = t1.toggle(
-        "模擬模式（全部答完才看評分）", key=init(key("simulation"), True),
-        help="開啟時，每題答完只顯示「已收到」；評分、理由、錨點與題型都要到結果頁才會出現。",
-    )
-    intro = t2.toggle(
-        "固定自我介紹開場", key=init(key("intro"), True),
-        help="第一題固定是「請先做一個自我介紹。」，不算在題數與配額內，分數另外列出、不計入整體平均。",
-    )
+               '<div class="hero-sub">每一題的類別與主題由程式依比重決定，LLM 只負責把題目寫出來。</div>')
+
+    # ---- 1. 面試官設定（左右並排）----
+    section_title("面試官設定", "學校風格、目標系所、題數與練習方式")
     all_profiles = get_profiles()
-    pid = st.selectbox(
-        "面試風格設定檔", list(all_profiles), format_func=lambda p: all_profiles[p].name, key=key("profile_id")
-    )
+    c1, c2 = st.columns(2, gap="large")
+    with c1:
+        pid = st.selectbox(
+            "面試風格設定檔（學校風格）", list(all_profiles), format_func=lambda p: all_profiles[p].name, key=key("profile_id")
+        )
+    with c2:
+        target = st.text_input("目標系所（用來標出成績單裡的相關科目）", key=key("target_dept"))
     base = all_profiles[pid]
     st.info(base.disclaimer)
     if base.sources:
@@ -488,67 +467,50 @@ def render_setup() -> None:
         ))
     else:
         st.caption("來源：待補（目前沒有提供任何來源）。")
-
-    left, right = st.columns(2, gap="large")
-    with left:
-        st.subheader("題型比重")
-        st.caption("拉到 0 表示這一類不出。比重是相對值，系統會換算成題數。")
-        base_weights = {item.kind: item.weight for item in base.blueprint}
-        weights = {
-            k: st.slider(
-                profiles.KIND_LABELS[k], 0, 100, key=init(key(f"w_{pid}_{k}"), base_weights.get(k, 0))
-            )
-            for k in profiles.KINDS
-        }
+    c3, c4 = st.columns(2, gap="large")
+    with c3:
         n = st.slider("題數", 4, 10, key=init(key("n"), 6))
-        fixed = st.checkbox("固定亂數種子（同樣設定會得到同樣的題型順序）", key=key("fixed"))
-        seed = st.number_input(
-            "亂數種子", min_value=0, step=1, disabled=not fixed, key=init(key("seed"), 42)
+    with c4:
+        simulation = st.toggle(
+            "模擬模式（全部答完才看評分）", key=init(key("simulation"), True),
+            help="開啟時，每題答完只顯示「已收到」；評分、理由、錨點與題型都要到結果頁才會出現。",
         )
-        followup = st.checkbox(
-            f"允許追問（評分平均低於 {config.FOLLOWUP_THRESHOLD} 時，由程式觸發最多一次）",
-            key=init(key(f"fu_{pid}"), base.persona.followup_depth > 0),
+        intro = st.toggle(
+            "固定自我介紹開場", key=init(key("intro"), True),
+            help="第一題固定是「請先做一個自我介紹。」，不算在題數與配額內，分數另外列出、不計入整體平均。",
         )
-        with st.expander("進階設定"):
-            domain_choice = st.selectbox(
-                "專業知識題數", ["不指定"] + list(range(0, 11)), key=init(key("domain_fixed"), "不指定"),
-                help="不指定就沿用比重。指定後，專業知識題固定這麼多題，其餘題數依比重分配（種子仍可重現）。",
-            )
-            topics_text = st.text_area(
-                "專業科目清單（備案：沒有成績單時，專業知識題從這裡抽；每行一個）",
-                height=100, key=init(key(f"topics_{pid}"), "\n".join(base.pools.domain_topics)),
-            )
-            r1, r2 = st.columns(2)
-            rate = r1.number_input(
-                "語速（單位／秒）", min_value=0.5, max_value=20.0, step=0.1, key=init(key("rate"), timing.DEFAULT_RATE),
-                help="中文字 1 單位，英文單字 2 單位，標點與空白不計。",
-            )
-            limit = r2.number_input(
-                "目標時限（秒）", min_value=10, max_value=1200, step=10, key=init(key("limit"), timing.DEFAULT_LIMIT_SECONDS)
-            )
-            st.caption(timing.CALIBRATION_NOTE + "。")
-    with right:
-        st.subheader("你的資料")
-        st.warning(PRIVACY_NOTICE)
-        target = st.text_input("目標系所（用來標出成績單裡的相關科目）", key=key("target_dept"))
-        tx = render_transcript_section(target)
-        st.divider()
-        payloads = {}
-        for field_key, types in (
-            (materials.FIELD_PORTFOLIO, ["txt", "md", "pdf"]),
-            (materials.FIELD_RESEARCH, ["txt", "md", "pdf"]),
-            (materials.FIELD_STUDY, ["txt", "md", "pdf"]),
-        ):
-            st.markdown(f"**{materials.FIELD_LABELS[field_key]}**" + {
-                materials.FIELD_PORTFOLIO: "（相當於「其他有利審查資料」；書審資料題從這裡出）",
-                materials.FIELD_RESEARCH: "（可選；研究計畫題從這裡與讀書計畫出）",
-                materials.FIELD_STUDY: "（可選；研究計畫題從這裡與研究計畫出）",
-            }[field_key])
+
+    # ---- 2. 資料上傳（2×2 並排；成績單的確認表格需要寬度，放在 2×2 的下面）----
+    section_title("資料上傳", "上傳的內容只放在記憶體，不存硬碟")
+    st.warning(PRIVACY_NOTICE)
+    store = get_tx_store()
+    row1, row2 = st.columns(2, gap="large"), st.columns(2, gap="large")
+    cells = {materials.FIELD_PORTFOLIO: row1[1], materials.FIELD_RESEARCH: row2[0], materials.FIELD_STUDY: row2[1]}
+    with row1[0]:
+        field_header("成績單", True, "標出修過的相關科目，作為「專業知識」題的依據；支援掃描檔 PDF。")
+        src = transcript_upload(store)
+    payloads = {}
+    for field_key, types, required, purpose in (
+        (materials.FIELD_PORTFOLIO, ["txt", "md", "pdf"], False,
+         "相當於「其他有利審查資料」；沒有上傳就不出「備審資料」題。"),
+        (materials.FIELD_RESEARCH, ["txt", "md", "pdf"], False,
+         "「研究計畫」題的來源之一；研究與讀書計畫都沒有，就不出這類題。"),
+        (materials.FIELD_STUDY, ["txt", "md", "pdf"], False,
+         "「研究計畫」題的另一個來源；研究與讀書計畫都沒有，就不出這類題。"),
+    ):
+        with cells[field_key]:
+            field_header(materials.FIELD_LABELS[field_key], required, purpose)
             payloads[field_key] = uploaded(field_key, types)
-        advisor = st.text_area(
-            "想找的指導教授或研究室（「指導教授契合度」題會用這段文字，沒填就改成一般題）",
-            height=90, key=key("advisor"),
-        )
+    tx = {"pending": False, "items": None, "reason": ""}
+    if src is not None:
+        _, _, h = src
+        if store.get(h) is None:  # 還沒讀取
+            tx = {"pending": True, "items": None, "reason": "已選好成績單但還沒有讀取並確認"}
+        else:
+            sub_title("成績單科目確認")
+            tx = render_transcript_section(target, store, h)
+    field_header("想找的指導教授或研究室", False, "「指導教授契合度」題會用這段文字；沒填就改成一般題。")
+    advisor = st.text_area("想找的指導教授或研究室", height=90, key=key("advisor"), label_visibility="collapsed")
 
     mats = {f: sync_field(f, *payloads[f]) for f in payloads}
     for f, m in mats.items():
@@ -562,6 +524,46 @@ def render_setup() -> None:
                 page = f"，第 {c.page} 頁" if c.page else ""
                 st.write(f"`{c.id}`　{c.title}（{len(c.text)} 字{page}）")
 
+    # ---- 3. 進階設定（預設摺疊）----
+    section_title("進階設定", "不需要調整也可以直接開始")
+    with st.expander("進階設定", expanded=False):
+        sub_title("題型比重")
+        st.caption("拉到 0 表示這一類不出。比重是相對值，系統會換算成題數。")
+        base_weights = {item.kind: item.weight for item in base.blueprint}
+        weights = {
+            k: st.slider(
+                profiles.KIND_LABELS[k], 0, 100, key=init(key(f"w_{pid}_{k}"), base_weights.get(k, 0))
+            )
+            for k in profiles.KINDS
+        }
+        sub_title("專業知識題")
+        domain_choice = st.selectbox(
+            "專業知識題數", ["不指定"] + list(range(0, 11)), key=init(key("domain_fixed"), "不指定"),
+            help="不指定就沿用比重。指定後，專業知識題固定這麼多題，其餘題數依比重分配（種子仍可重現）。",
+        )
+        topics_text = st.text_area(
+            "專業科目清單（備案：沒有成績單時，專業知識題從這裡抽；每行一個）",
+            height=110, key=init(key(f"topics_{pid}"), "\n".join(base.pools.domain_topics)),
+        )
+        sub_title("可重現與追問")
+        fixed = st.checkbox("固定亂數種子（同樣設定會得到同樣的題型順序）", key=key("fixed"))
+        seed = st.number_input(
+            "亂數種子", min_value=0, step=1, disabled=not fixed, key=init(key("seed"), 42)
+        )
+        followup = st.checkbox(
+            f"允許追問（評分平均低於 {config.FOLLOWUP_THRESHOLD} 時，由程式觸發最多一次）",
+            key=init(key(f"fu_{pid}"), base.persona.followup_depth > 0),
+        )
+        sub_title("自我介紹的時間預估")
+        rate = st.number_input(
+            "語速（單位／秒）", min_value=0.5, max_value=20.0, step=0.1, key=init(key("rate"), timing.DEFAULT_RATE),
+            help="中文字 1 單位，英文單字 2 單位，標點與空白不計。",
+        )
+        limit = st.number_input(
+            "自我介紹時限（秒）", min_value=10, max_value=1200, step=10, key=init(key("limit"), timing.DEFAULT_LIMIT_SECONDS)
+        )
+        st.caption(timing.CALIBRATION_NOTE + "。")
+
     manual_topics = [t.strip() for t in topics_text.splitlines() if t.strip()]
     domain_items, domain_private = transcript.domain_pool(tx["items"], manual_topics)
     has_domain = bool(domain_items)
@@ -573,8 +575,9 @@ def render_setup() -> None:
     )
     effective = effective_profile(base, adjusted, domain_items, followup)
     fixed_counts = {"domain": int(domain_choice)} if domain_choice != "不指定" and has_domain else {}
-    st.divider()
-    st.subheader("本場題型配額")
+
+    # ---- 4. 本場題型配額與開始 ----
+    section_title("本場題型配額")
     if not effective.blueprint and not fixed_counts:
         st.error("所有類別的比重都是 0（或這些類別都沒有資料），至少要有一類可以出題。")
     else:
@@ -609,7 +612,7 @@ def render_setup() -> None:
         st.warning(f"暫時不能開始面試：{tx['reason']}。")
     # 不用 on_click：callback 會在腳本重跑之前執行，讀到的是上一次執行存下的過期設定。
     # 按鈕回傳 True 時，上面的設定已經是這一次執行剛存好的。
-    if st.button("🚀 開始面試", type="primary", disabled=not can_start):
+    if st.button("🚀 開始面試", type="primary", disabled=not can_start, width="stretch"):
         start_interview()
         st.rerun()
 
@@ -721,8 +724,8 @@ def speak_button(text: str) -> None:
     payload = js_string(text)
     page = f"""
 <div style="font-family:sans-serif">
-  <button id="b" style="padding:6px 14px;border-radius:999px;border:1px solid #00e5ff;background:#0b0e2c;color:#00e5ff;cursor:pointer">🔊 朗讀這題（實驗性）</button>
-  <span id="m" style="margin-left:8px;color:#ffd166;font-size:13px"></span>
+  <button id="b" style="padding:8px 18px;border-radius:999px;border:1.5px solid {theme.PALETTE['primary']};background:{theme.PALETTE['surface']};color:{theme.PALETTE['primary_hover']};font-size:17px;font-weight:600;cursor:pointer">🔊 朗讀這題（實驗性）</button>
+  <span id="m" style="margin-left:8px;color:{theme.PALETTE['warning_text']};font-size:15px"></span>
 </div>
 <script>
 const text = {payload};
@@ -749,7 +752,7 @@ btn.onclick = () => {{
 def render_activity_panel() -> None:
     sess: InterviewSession | None = ss().get("sess")
     with st.sidebar:
-        st.markdown("### 🧭 活動面板")
+        st.markdown("### 程式決策紀錄")
         if sess is None:
             st.caption("開始面試後，這裡會即時列出程式做的每個決定。")
         else:
@@ -805,7 +808,7 @@ def render_interview() -> None:
             if not sim:  # 模擬模式不顯示題型、追問標記與原規劃
                 meta = (
                     f'<span class="pill pill-progress">{progress}</span>' + tag_html(pq.kind)
-                    + ('<span class="pill" style="border-color:#ff4fa3;color:#ff4fa3">追問</span>' if turn.is_followup else "")
+                    + ('<span class="pill" style="border-color:' + theme.PALETTE["error"] + ';color:' + theme.PALETTE["error_text"] + '">追問</span>' if turn.is_followup else "")
                     + (f'<span class="pill">原規劃：{esc(profiles.KIND_LABELS[pq.planned_kind])}</span>'
                        if pq.kind != pq.planned_kind else "")
                 )
@@ -891,6 +894,29 @@ def reset_for_next_round() -> None:
     ss().stage = "setup"
 
 
+def planned_vs_actual_chart(df: pd.DataFrame) -> None:
+    """預定 vs 實際的長條圖。兩個暖色（深焦糖與琥珀）亮度差大，色盲也分得出來；長條有深色外框與數字標籤；
+    圖例與座標軸文字放大。"""
+    kinds, series = list(df.index), ["預定分配", "實際分配"]
+    data = pd.DataFrame([{"題型": k, "類型": s, "題數": int(df.loc[k, s])} for k in kinds for s in series])
+    text_color, bg = theme.PALETTE["text"], theme.PALETTE["bg"]
+    base = alt.Chart(data).encode(
+        y=alt.Y("題型:N", sort=kinds, axis=alt.Axis(title=None, labelFontSize=19, labelColor=text_color, labelLimit=280,
+                                                     ticks=False, domain=False)),
+        yOffset=alt.YOffset("類型:N", sort=series),
+    )
+    bars = base.mark_bar(size=24, stroke=text_color, strokeWidth=1).encode(
+        x=alt.X("題數:Q", axis=alt.Axis(title="題數", tickMinStep=1, format="d", labelFontSize=17, titleFontSize=18,
+                                         labelColor=text_color, titleColor=text_color, gridColor=theme.PALETTE["border"])),
+        color=alt.Color("類型:N", sort=series, scale=alt.Scale(domain=series, range=[theme.CHART_PLANNED, theme.CHART_ACTUAL]),
+                        legend=alt.Legend(title=None, orient="top", labelFontSize=19, symbolSize=420, labelColor=text_color)),
+    )
+    labels = base.mark_text(align="left", dx=8, fontSize=18, fontWeight="bold", color=text_color).encode(
+        x="題數:Q", text=alt.Text("題數:Q", format="d"))
+    chart = (bars + labels).properties(height=max(130, 74 * len(kinds))).configure_view(strokeWidth=0).configure(background=bg)
+    st.altair_chart(chart, theme=None, width="stretch")
+
+
 def render_turn_detail(t) -> None:
     """一題的題目、回答、預估時間與評分卡。"""
     cfg = ss().get("timing") or {}
@@ -904,6 +930,15 @@ def render_turn_detail(t) -> None:
         st.info("這題沒有評分（沒有實際回答，或已達呼叫上限）。")
 
 
+def stat_cards(cards: list[tuple[str, str]]) -> None:
+    """統計卡片橫向排列（窄螢幕 Streamlit 會自動改成直排）。每張卡片是一個 markdown 元素，內含標籤與數值。"""
+    for col, (label, value_html) in zip(st.columns(len(cards), gap="medium"), cards):
+        col.markdown(
+            f'<div class="stat-card"><div class="stat-label">{label}</div><div class="stat-value">{value_html}</div></div>',
+            unsafe_allow_html=True,
+        )
+
+
 def render_result() -> None:
     sess: InterviewSession = ss().sess
     html_block('<div class="hero-title">🏁 練習結束</div>')
@@ -912,7 +947,7 @@ def render_result() -> None:
         "（勾選「固定亂數種子」並填同一個數字，就能重現同樣的題型順序）"
     )
 
-    st.subheader("題型分配：預定 vs 實際")
+    section_title("題型分配：預定 vs 實際")
     labels = [profiles.KIND_LABELS[k] for k in profiles.KINDS]
     actual = sess.actual_counts()
     df = pd.DataFrame(
@@ -923,27 +958,24 @@ def render_result() -> None:
         index=labels,
     )
     df = df[(df["預定分配"] > 0) | (df["實際分配"] > 0)]
-    st.bar_chart(df, color=["#00e5ff", "#ff4fa3"], stack=False, horizontal=True)
+    planned_vs_actual_chart(df)
     st.caption("預定分配是程式依比重算出的題數；實際分配是真正問出的題數。"
                "兩者不同通常是因為資料不足改成一般題，或引用檢查沒通過而降級。")
 
     avg = sess.average()
-    st.subheader("成績")
-    st.markdown(
-        f'整體平均　<span class="avg-big">{avg if avg is not None else "—"}</span> / 5',
-        unsafe_allow_html=True,
-    )
+    section_title("成績")
     cited, total = sess.anchor_citation()
-    st.markdown(
-        f"備審類題目引用錨點段落：**{format_anchor_citation(cited, total)}**",
-        help="只統計「備審資料」與「研究計畫」題（不含追問）。沒有引用錨點段落的題目不會被降級，只是記錄下來。",
-    )
+    cards = [
+        ("整體平均", f'<span class="avg-big">{avg if avg is not None else "—"}</span> / 5'),
+        ("備審類題目引用錨點段落", format_anchor_citation(cited, total)),
+    ]
     intro_turn = sess.intro_turn
     if intro_turn is not None:
-        st.markdown(
-            "自我介紹（不計入題數與整體平均）："
-            + (f"**{intro_turn.score.average()}** / 5" if intro_turn.score else "未評分")
-        )
+        cards.append(("自我介紹（不計入題數與整體平均）",
+                      f"{intro_turn.score.average()} / 5" if intro_turn.score else "未評分"))
+    stat_cards(cards)
+    st.caption("備審類題目引用錨點段落：只統計「備審資料」與「研究計畫」題（不含追問）。"
+               "沒有引用錨點段落的題目不會被降級，只是記錄下來。")
     skipped = sum(t.skipped for t in sess.main_turns)
     if skipped:
         st.caption(f"有 {skipped} 題沒有實際回答，不計入平均。追問的分數另外列出，不計入整體平均。")
@@ -951,7 +983,7 @@ def render_result() -> None:
         label = sess.label(t) + ("（追問）" if t.is_followup else "")
         score_text = f"平均 {t.score.average()}" if t.score else "未評分"
         if sess.simulation:  # 模擬模式：評分卡一次全部攤開
-            st.markdown(f"#### {label}　{profiles.KIND_LABELS[t.planned.kind]}　{score_text}")
+            sub_title(f"{label}　{profiles.KIND_LABELS[t.planned.kind]}　{score_text}")
             render_turn_detail(t)
         else:
             with st.expander(f"{label}　{profiles.KIND_LABELS[t.planned.kind]}　{score_text}"):
@@ -968,20 +1000,23 @@ def render_result() -> None:
                     )
 
     st.divider()
-    c1, c2, c3 = st.columns(3)
+    c1, c2 = st.columns(2)
     c1.download_button("⬇️ 下載紀錄（Markdown）", sess.export_markdown(), "interview_practice.md", "text/markdown",
-                       on_click="ignore")
+                       on_click="ignore", width="stretch")
     c2.download_button("⬇️ 下載紀錄（JSON）", sess.export_json(), "interview_practice.json", "application/json",
-                       on_click="ignore")
-    c3.button("🔄 再來一場", type="primary", on_click=reset_for_next_round)
+                       on_click="ignore", width="stretch")
+    st.button("🔄 再來一場", type="primary", on_click=reset_for_next_round, width="stretch")
     st.caption("紀錄只在你的瀏覽器下載，伺服器不會保存你的回答內容。")
 
 
 # ---------- 主程式 ----------
 
-html_block(CSS)
+html_block(theme.CSS)
 keep_setup_alive()
 if "stage" not in ss():
     ss().stage = "setup"
+if theme.width_css(ss().stage):  # 作答頁比設定頁、結果頁窄
+    html_block(theme.width_css(ss().stage))
 render_activity_panel()
+collapse_sidebar_once()
 {"setup": render_setup, "interview": render_interview, "result": render_result}[ss().stage]()

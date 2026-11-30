@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
+import importlib.util
 import math
 import random
 from dataclasses import replace
@@ -19,9 +20,13 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
-from interview_agent import availability, config, kb, materials, planner, profiles, theme, timing, transcript
+from interview_agent import (
+    availability, config, kb, materials, planner, profiles, stt, theme, timing, tracing, transcript, voice,
+)
 from interview_agent.htmlutil import js_string
-from interview_agent.session import BudgetExceeded, InterviewSession, format_anchor_citation
+from interview_agent.session import (
+    INPUT_MODE_LABELS, BudgetExceeded, InterviewSession, format_anchor_citation, format_voice_stats, voice_stats,
+)
 
 st.set_page_config(page_title="面試練習 Agent", page_icon="🎤", layout="wide", initial_sidebar_state="collapsed")
 
@@ -32,6 +37,7 @@ EVENT_ICONS = {
 }
 # 模擬模式在結果頁之前，活動面板只能列這些事件（呼叫次數與用量）；題型、錨點、檢索、引用檢查、評分都不能出現
 SIMULATION_VISIBLE_TAGS = {"llm", "budget"}
+STT_MODEL_LABELS = {"large-v3-turbo": "large-v3-turbo（較準確，預設）", "small": "small（較快）"}
 
 # ---------- 小工具 ----------
 
@@ -50,6 +56,13 @@ def load_embedder():
     """向量模型只載入一次，所有 session 共用。"""
     kb.embed(["預熱"])
     return kb.embed
+
+
+@st.cache_resource(show_spinner="第一次使用要下載語音模型，請稍候")
+def load_stt_model(name: str):
+    """語音轉文字模型（本機 faster-whisper）：整個 app 只載入一次，所有 session 共用。
+    沒安裝 faster-whisper 或載入失敗時會丟例外，由呼叫端改成只能打字。"""
+    return stt.load_model(name)
 
 
 @st.cache_resource
@@ -190,6 +203,14 @@ def kind_materials(mats: dict) -> dict:
     return out
 
 
+def new_voice_state(voice_cfg: dict) -> voice.VoiceState:
+    """每場面試一份語音狀態；沒安裝 faster-whisper 就一開始改成只能打字。"""
+    state = voice.new_state()
+    if voice_cfg.get("enabled") and importlib.util.find_spec("faster_whisper") is None:
+        voice.mark_unavailable(state, voice.NOT_INSTALLED_NOTICE)
+    return state
+
+
 def start_interview() -> None:
     cfg = ss().setup_cfg
     seed = cfg["seed"] if cfg["fixed_seed"] else random.SystemRandom().randrange(1_000_000)
@@ -202,6 +223,7 @@ def start_interview() -> None:
         trace_file=config.APP_TRACE_FILE, max_calls=config.MAX_API_CALLS_PER_SESSION,
     )
     ss().tx_base = {}  # 離開設定畫面：表格資料下次回來時用最新的勾選與修改重新建立
+    ss().voice_cfg, ss().voice = cfg["voice"], new_voice_state(cfg["voice"])
     ss().sess, ss().timing, ss().stage = sess, cfg["timing"], "interview"
     ss().pending_answer, ss().error, ss().budget_hit = None, None, False
     if cfg["intro"]:  # 固定開場：不呼叫模型出題
@@ -563,6 +585,16 @@ def render_setup() -> None:
             "自我介紹時限（秒）", min_value=10, max_value=1200, step=10, key=init(key("limit"), timing.DEFAULT_LIMIT_SECONDS)
         )
         st.caption(timing.CALIBRATION_NOTE + "。")
+        sub_title("語音作答")
+        voice_on = st.toggle(
+            "語音作答", key=init(key("voice_enabled"), True),
+            help="作答時可以錄音，轉成文字後讓你確認與修改才送出。轉文字在這台電腦上進行，音訊不存檔、不送到任何 API。",
+        )
+        stt_model = st.selectbox(
+            "語音模型", list(STT_MODEL_LABELS), format_func=STT_MODEL_LABELS.get, disabled=not voice_on,
+            key=init(key("stt_model"), config.STT_DEFAULT_MODEL),
+        )
+        st.caption("第一次使用某個模型要先下載（small 約 0.5 GB、large-v3-turbo 約 1.6 GB），之後用本機的快取。")
 
     manual_topics = [t.strip() for t in topics_text.splitlines() if t.strip()]
     domain_items, domain_private = transcript.domain_pool(tx["items"], manual_topics)
@@ -606,6 +638,7 @@ def render_setup() -> None:
         "materials": kind_materials(mats), "domain_private": domain_private, "fixed_counts": fixed_counts,
         "simulation": bool(simulation), "intro": bool(intro),
         "timing": {"rate": float(rate), "limit": int(limit)},
+        "voice": {"enabled": bool(voice_on), "model": stt_model},
     }
     can_start = bool(effective.blueprint or fixed_counts) and not tx["pending"]
     if tx["pending"]:
@@ -620,7 +653,7 @@ def render_setup() -> None:
 # ---------- B. 面試畫面 ----------
 
 
-def request(action: str, answer: str | None = None) -> None:
+def request(action: str, answer: str | None = None, voice_info: dict | None = None) -> None:
     """按鈕或送出回答只負責「登記」一個待執行的動作；真正的呼叫在 run_pending，且只執行一次。
 
     先確認目前的狀態允許這個動作，連按兩次按鈕時第二次會被忽略。
@@ -635,6 +668,7 @@ def request(action: str, answer: str | None = None) -> None:
     if ss().get("pending") or ss().get("inflight") or not allowed:
         return
     ss().pending, ss().pending_answer, ss().error = action, answer, None
+    ss().pending_voice = voice_info  # 語音作答的數字（沒有文字）；打字作答為 None
 
 
 def retry() -> None:
@@ -666,7 +700,8 @@ def run_pending() -> None:
             elif action == "followup":
                 sess.ask_followup()
             else:
-                sess.submit_answer(ss().pending_answer or "")
+                info = ss().get("pending_voice")
+                sess.submit_answer(ss().pending_answer or "", input_mode="voice" if info else "typed", voice=info)
     except BudgetExceeded as e:
         ss().budget_hit = True
         failed = None
@@ -709,7 +744,7 @@ def render_score_card(turn) -> None:
     html_block(
         '<div class="scorecard">'
         f'<div style="display:flex;justify-content:space-between;align-items:baseline">'
-        f"<b>評分</b><span>平均 <span class=\"avg-big\">{s.average()}</span> / 5</span></div>"
+        f"<span><b>評分</b>　{mode_pill(turn)}</span><span>平均 <span class=\"avg-big\">{s.average()}</span> / 5</span></div>"
         + score_bar("具體程度", s.specificity)
         + score_bar("切題程度", s.relevance)
         + score_bar("條理", s.structure)
@@ -760,6 +795,9 @@ def render_activity_panel() -> None:
             c1, c2 = st.columns(2)
             c1.metric("輸入 tokens", f"{sess.input_tokens:,}")
             c2.metric("輸出 tokens", f"{sess.output_tokens:,}")
+            stt_line = voice.describe_last(getattr(ss().get("voice"), "last", None))
+            if stt_line:  # 只有長度與模型，不含內容；轉文字在本機進行，不計入上面的 API 呼叫
+                st.caption("🎙️ " + stt_line)
             events = sess.events
             hidden = sess.simulation and ss().stage != "result"
             if hidden:  # 模擬模式：到結果頁之前，只列呼叫次數與用量，不列題型、錨點、檢索與評分
@@ -778,11 +816,92 @@ def render_activity_panel() -> None:
 
 
 def estimate_caption(turn) -> None:
-    """答完之後顯示預估時間。只是估計。"""
-    if turn.answer and turn.answer.strip():
-        cfg = ss().get("timing") or {}
-        est = timing.describe(turn.answer, cfg.get("rate", timing.DEFAULT_RATE), cfg.get("limit", timing.DEFAULT_LIMIT_SECONDS))
-        st.caption(est.message)
+    """答完之後的時間說明。打字作答是依字數的預估（只是估計）；自我介紹用語音作答時，顯示實際錄音秒數與實際語速。"""
+    cfg = ss().get("timing") or {}
+    rate, limit = cfg.get("rate", timing.DEFAULT_RATE), cfg.get("limit", timing.DEFAULT_LIMIT_SECONDS)
+    if turn.is_intro and turn.input_mode == "voice" and turn.voice and not turn.skipped:
+        st.caption(timing.describe_recording(turn.voice["audio_seconds"], limit))
+        line = timing.describe_rate(turn.answer or "", turn.voice.get("speech_seconds", 0.0), rate)
+        if line:
+            st.caption(line)
+    elif turn.answer and turn.answer.strip():
+        st.caption(timing.describe(turn.answer, rate, limit).message)
+
+
+def mode_pill(turn) -> str:
+    """作答方式的小標籤（語音作答／打字作答）。沒有實際回答（跳過）的題目沒有作答方式。"""
+    if turn.skipped:
+        return ""
+    return f'<span class="pill">{INPUT_MODE_LABELS[turn.input_mode]}</span>'
+
+
+def log_answer_input(sess: InterviewSession, turn, fields: dict) -> None:
+    """每次作答記一行：打字只記 input_mode，語音另外記長度與字數。絕不記轉出或送出的文字。"""
+    if sess.trace_file is not None:
+        tracing.log(trace_file=sess.trace_file, agent="app", session_id=sess.session_id,
+                    event="answer_input", turn_index=turn.index, **fields)
+
+
+def run_voice_transcription(state: voice.VoiceState, model_name: str) -> None:
+    """轉文字中：載入模型（第一次會下載）並轉換。音訊只在記憶體，轉完就丟；任何失敗都改成只能打字。"""
+    try:
+        model = load_stt_model(model_name)
+    except Exception as e:  # 包含沒安裝 faster-whisper（ImportError）與模型下載、載入失敗
+        voice.mark_unavailable(state, voice.NOT_INSTALLED_NOTICE if isinstance(e, ImportError) else voice.failure_notice(e))
+        return
+    wait = voice.estimate_seconds(voice.wav_seconds(state.audio or b""), model_name)
+    with st.spinner(f"正在把語音轉成文字，預估約 {wait} 秒…"):
+        voice.finish_transcription(state, stt.transcribe, model, model_name)
+
+
+def render_voice_zone(sess: InterviewSession, turn) -> bool:
+    """語音作答區（題目卡下方、輸入框上方）。回傳 True 代表正在「確認中」：原本的輸入框要隱藏，避免從兩個地方送出。"""
+    cfg = ss().get("voice_cfg") or {}
+    if not cfg.get("enabled"):
+        return False
+    state = voice.sync_turn(ss().setdefault("voice", new_voice_state(cfg)), len(sess.turns))
+    sub_title("語音作答")
+    if not state.available:
+        st.caption(state.unavailable_reason)
+        return False
+    if state.phase == voice.TRANSCRIBING:
+        run_voice_transcription(state, cfg["model"])
+        st.rerun()
+    if state.phase == voice.CONFIRMING:
+        text_key = key(f"voice_text_{state.turn_key}_{state.recordings}", track=False)
+        ss().setdefault(text_key, state.text)  # 每次錄音一個新 key，不會帶到上一次的文字
+        edited = st.text_area("轉出的文字（可以直接修改，按「確認送出」才會送出）", height=170, key=text_key)
+        if turn.is_intro:  # 自我介紹：用實際錄音長度對照上限，並算出實際語速（打字作答仍用估計）
+            t_cfg = ss().get("timing") or {}
+            st.caption(timing.describe_recording(state.audio_seconds, t_cfg.get("limit", timing.DEFAULT_LIMIT_SECONDS)))
+            rate_line = timing.describe_rate(edited, state.speech_seconds, t_cfg.get("rate", timing.DEFAULT_RATE))
+            if rate_line:
+                st.caption(rate_line)
+            st.caption(f"說話約 {state.speech_seconds:.1f} 秒；轉換花了 {state.stt_seconds:.1f} 秒，模型 {state.model}。")
+        else:
+            st.caption(
+                f"錄音長度 {state.audio_seconds:.1f} 秒（說話約 {state.speech_seconds:.1f} 秒），"
+                f"轉換花了 {state.stt_seconds:.1f} 秒，模型 {state.model}。"
+            )
+        b1, b2 = st.columns(2)
+        if b1.button("✅ 確認送出", type="primary", key=key("voice_confirm", track=False)):
+            submission = voice.confirm(state, edited)
+            if submission is not None:
+                log_answer_input(sess, turn, submission.trace)
+                info = {k: v for k, v in submission.trace.items() if k != "input_mode"}
+                request("evaluate", submission.text, info)  # 之後和打字一樣：評分、追問、模擬模式都由原本的流程處理
+                st.rerun()
+        if b2.button("🔄 重錄", key=key("voice_redo", track=False)):
+            voice.redo(state)
+            st.rerun()
+        return True
+    if state.notice:
+        st.warning(state.notice)
+    recording = st.audio_input("按一下開始錄音，再按一下停止", sample_rate=16000, key=key(state.widget_key, track=False))
+    st.caption("錄音只在這台電腦上轉成文字，轉完會讓你確認與修改；音訊不存檔、不送到任何地方。也可以直接打字。")
+    if recording is not None and voice.begin_transcription(state, recording.getvalue()):
+        st.rerun()
+    return False
 
 
 def render_interview() -> None:
@@ -867,20 +986,25 @@ def render_interview() -> None:
         cfg = ss().get("timing") or {}
         rate, limit = cfg.get("rate", timing.DEFAULT_RATE), cfg.get("limit", timing.DEFAULT_LIMIT_SECONDS)
         with stage:
-            text = st.text_area("你的自我介紹（寫好後按「送出」；留空送出會跳過）", height=220, key="intro_text")
-            st.caption(timing.describe(text, rate, limit).message)
-            st.caption(f"語速 {rate:g} 單位/秒、時限 {limit} 秒，可到設定畫面的「進階設定」調整。{timing.CALIBRATION_NOTE}。")
-            b1, b2 = st.columns(2)
-            if b1.button("送出自我介紹", type="primary"):
-                request("evaluate", text)
-                st.rerun()
-            b2.button("⏭️ 跳過", on_click=request, args=("evaluate", ""))
+            if not render_voice_zone(sess, turn):  # 語音確認中就隱藏原本的輸入框
+                text = st.text_area("你的自我介紹（寫好後按「送出」；留空送出會跳過）", height=220, key="intro_text")
+                st.caption(timing.describe(text, rate, limit).message)
+                st.caption(f"語速 {rate:g} 單位/秒、時限 {limit} 秒，可到設定畫面的「進階設定」調整。{timing.CALIBRATION_NOTE}。")
+                b1, b2 = st.columns(2)
+                if b1.button("送出自我介紹", type="primary"):
+                    log_answer_input(sess, turn, voice.typed_trace())
+                    request("evaluate", text)
+                    st.rerun()
+                b2.button("⏭️ 跳過", on_click=request, args=("evaluate", ""))
     elif awaiting_answer:
-        answer = st.chat_input("輸入你的回答（直接送出空白或「不知道」會跳過這題，不評分）")
-        if answer is not None:
-            request("evaluate", answer)
-            st.rerun()
-        st.button("⏭️ 跳過這題", on_click=request, args=("evaluate", ""))
+        confirming = render_voice_zone(sess, turn)  # 題目卡（上面那一排）的下方，全寬，不放進欄裡
+        if not confirming:  # 語音確認中就隱藏輸入框與跳過鈕，避免同時從兩個地方送出
+            answer = st.chat_input("輸入你的回答（直接送出空白或「不知道」會跳過這題，不評分）")
+            if answer is not None:
+                log_answer_input(sess, turn, voice.typed_trace())
+                request("evaluate", answer)
+                st.rerun()
+            st.button("⏭️ 跳過這題", on_click=request, args=("evaluate", ""))
 
 
 # ---------- C. 結束畫面 ----------
@@ -889,7 +1013,8 @@ def render_interview() -> None:
 def reset_for_next_round() -> None:
     # 設定與貼上的文字由保活保留，上傳的檔案另外沿用
     ss().reuse = dict(ss().get("last_payloads", {}))
-    for k in ("sess", "pending", "pending_answer", "error", "budget_hit", "retry_action", "inflight", "intro_text"):
+    for k in ("sess", "pending", "pending_answer", "error", "budget_hit", "retry_action", "inflight", "intro_text",
+              "voice", "voice_cfg", "pending_voice"):
         ss().pop(k, None)
     ss().stage = "setup"
 
@@ -919,11 +1044,9 @@ def planned_vs_actual_chart(df: pd.DataFrame) -> None:
 
 def render_turn_detail(t) -> None:
     """一題的題目、回答、預估時間與評分卡。"""
-    cfg = ss().get("timing") or {}
     st.markdown(f"**面試官**：{t.planned.question.question}")
     st.markdown(f"**我的回答**：{t.answer or '（空白）'}")
-    if t.answer and t.answer.strip():
-        st.caption(timing.describe(t.answer, cfg.get("rate", timing.DEFAULT_RATE), cfg.get("limit", timing.DEFAULT_LIMIT_SECONDS)).message)
+    estimate_caption(t)
     if t.score:
         render_score_card(t)
     else:
@@ -974,6 +1097,9 @@ def render_result() -> None:
         cards.append(("自我介紹（不計入題數與整體平均）",
                       f"{intro_turn.score.average()} / 5" if intro_turn.score else "未評分"))
     stat_cards(cards)
+    voice_line = format_voice_stats(voice_stats(sess.turns))  # 資料是這場每題記下的數字，不讀紀錄檔
+    if voice_line:
+        st.caption("🎙️ " + voice_line)
     st.caption("備審類題目引用錨點段落：只統計「備審資料」與「研究計畫」題（不含追問）。"
                "沒有引用錨點段落的題目不會被降級，只是記錄下來。")
     skipped = sum(t.skipped for t in sess.main_turns)
@@ -989,11 +1115,10 @@ def render_result() -> None:
             with st.expander(f"{label}　{profiles.KIND_LABELS[t.planned.kind]}　{score_text}"):
                 st.markdown(f"**面試官**：{t.planned.question.question}")
                 st.markdown(f"**我的回答**：{t.answer or '（空白）'}")
-                if t.answer and t.answer.strip():
-                    cfg = ss().get("timing") or {}
-                    st.caption(timing.describe(t.answer, cfg.get("rate", timing.DEFAULT_RATE), cfg.get("limit", timing.DEFAULT_LIMIT_SECONDS)).message)
+                estimate_caption(t)
                 if t.score:
                     s = t.score
+                    html_block(f'<div class="meta-row">{mode_pill(t)}</div>')
                     st.markdown(
                         f"具體 {s.specificity}　切題 {s.relevance}　條理 {s.structure}\n\n"
                         f"理由：{s.reason}\n\n建議：{s.suggestion}"

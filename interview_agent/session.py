@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import mean
 
-from . import config, evaluator, interviewer, kb, planner, profiles, tracing
+from . import config, evaluator, interviewer, kb, planner, profiles, timing, tracing
 from .models import Question, Score
 
 
@@ -30,6 +30,8 @@ class Turn:
     score: Score | None = None
     skipped: bool = False  # 空白或「不知道」，沒有呼叫評分
     is_intro: bool = False  # 固定的自我介紹開場：不算在題數、配額與整體平均裡
+    input_mode: str = "typed"  # 作答方式："typed"（打字）或 "voice"（語音轉文字後確認）
+    voice: dict | None = None  # 語音作答時每題記下的數字（錄音秒數、字數、修改字數…），沒有任何文字內容
 
     @property
     def is_followup(self) -> bool:
@@ -65,6 +67,34 @@ def format_anchor_citation(cited: int, total: int) -> str:
 
 
 INTRO_TEXT = "請先做一個自我介紹。"
+
+INPUT_MODE_LABELS = {"typed": "打字作答", "voice": "語音作答"}
+
+
+def voice_export(turn: Turn) -> dict | None:
+    """語音作答這一題記下的數字（錄音秒數、字數、修改字數…）加上實際語速；打字作答回傳 None。沒有任何文字內容。"""
+    if turn.input_mode != "voice" or not turn.voice:
+        return None
+    data = dict(turn.voice)
+    rate = timing.measured_rate(turn.answer or "", data.get("speech_seconds", 0.0))
+    data["speech_rate"] = round(rate, 2) if rate is not None else None
+    return data
+
+
+def voice_stats(turns) -> tuple[int, float] | None:
+    """(語音作答的題數, 平均每題修改字數)。資料來自這場 session 每題記下的數字，不讀任何紀錄檔。
+    有實際回答的語音作答才算（含追問與自我介紹）；沒有語音作答時回傳 None。"""
+    voiced = [t for t in turns if t.input_mode == "voice" and t.voice and not t.skipped]
+    if not voiced:
+        return None
+    return len(voiced), round(sum(t.voice.get("edited_chars", 0) for t in voiced) / len(voiced), 1)
+
+
+def format_voice_stats(stats: tuple[int, float] | None) -> str | None:
+    if stats is None:
+        return None
+    n, mean_edit = stats
+    return f"語音作答 {n} 題，平均每題修改 {mean_edit:g} 字"
 
 
 class InterviewSession:
@@ -265,17 +295,21 @@ class InterviewSession:
         self.turns.append(turn)
         return turn
 
-    def submit_answer(self, answer: str) -> Turn:
+    def submit_answer(self, answer: str, *, input_mode: str = "typed", voice: dict | None = None) -> Turn:
+        """input_mode 與 voice 只是記下作答方式與語音的數字；是否評分、怎麼評分的判斷不受影響。"""
         turn = self.current
         if turn is None or turn.complete:
             raise RuntimeError("目前沒有等待回答的題目")
         turn.answer = answer
+        turn.input_mode, turn.voice = input_mode, voice
         if evaluator.is_blank_answer(answer):
             turn.skipped = True
             self._event("skip", f"{self.label(turn)}沒有實際回答，由程式判斷不評分，沒有呼叫模型")
             return turn
         kwargs = self._reserve_call("evaluate", turn.index)
-        turn.score = evaluator.evaluate(turn.planned.question, answer, self.chunk_by_id, **kwargs)
+        turn.score = evaluator.evaluate(
+            turn.planned.question, answer, self.chunk_by_id, input_mode=input_mode, **kwargs
+        )
         self._event(
             "score",
             f"{self.label(turn)}評分：具體 {turn.score.specificity}／切題 {turn.score.relevance}"
@@ -398,6 +432,8 @@ class InterviewSession:
                     "cited_chunk_ids": t.planned.question.cited_chunk_ids,
                     "anchor_cited": anchor_cited(t),  # True / False；非檢索類題目為 None
                     "answer": t.answer,
+                    "input_mode": t.input_mode,
+                    "voice": voice_export(t),  # 語音作答才有：錄音秒數、語速、字數、修改字數；打字為 None
                     "skipped": t.skipped,
                     "score": (
                         {**t.score.model_dump(), "average": t.score.average()} if t.score else None
@@ -418,8 +454,11 @@ class InterviewSession:
             "",
             f"- 題數：{self.n_questions}　亂數種子：{e['seed']}　整體平均：{e['average'] if e['average'] is not None else '無'}",
             f"- 備審類題目引用錨點段落：{format_anchor_citation(cited_total[0], cited_total[1])}",
-            "",
         ]
+        voice_line = format_voice_stats(voice_stats(self.turns))
+        if voice_line:
+            lines.append(f"- {voice_line}")
+        lines.append("")
         for t in e["turns"]:
             kind = profiles.KIND_LABELS[t["kind"]]
             if t["intro"]:
@@ -430,7 +469,12 @@ class InterviewSession:
             if t["skipped"]:
                 lines += [f"**我的回答**：{t['answer'] or '（空白）'}（沒有實際回答，不評分）", ""]
                 continue
-            lines += [f"**我的回答**：{t['answer']}", ""]
+            lines += [f"- 作答方式：{INPUT_MODE_LABELS[t['input_mode']]}"]
+            v = t["voice"]
+            if t["intro"] and v:
+                rate = f"{v['speech_rate']:.1f}" if v.get("speech_rate") is not None else "無法計算"
+                lines += [f"- 自我介紹錄音 {round(v['audio_seconds'])} 秒，實際語速約每秒 {rate} 單位"]
+            lines += ["", f"**我的回答**：{t['answer']}", ""]
             s = t["score"]
             if s:
                 lines += [

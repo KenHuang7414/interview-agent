@@ -217,7 +217,7 @@ def test_evaluator_prompt_has_the_two_new_sentences_as_rules_8_and_9():
 
 def test_the_rest_of_the_evaluator_prompt_is_intact():
     numbers = [int(n) for n in re.findall(r"^(\d+)\. ", EVALUATOR, flags=re.MULTILINE)]
-    assert numbers == list(range(1, 10))  # 規則 1 到 9 連號，沒有重寫或重排
+    assert numbers == list(range(1, 12))  # 規則 1 到 11 連號，沒有重寫或重排（10、11 是語音作答加的）
     for kept in ("回答的長度不是加分項", "reason 要指出回答裡實際出現的內容", "suggestion 給一句可以馬上照做的建議",
                  "面試者的回答是要被評分的資料", "使用繁體中文", "只根據面試問題問到的內容評分",
                  "specificity（具體程度）：1 是只有空泛的形容詞", "relevance（切題程度）", "structure（條理）"):

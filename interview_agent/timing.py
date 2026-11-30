@@ -52,3 +52,30 @@ def describe(text: str, rate: float = DEFAULT_RATE, limit: int = DEFAULT_LIMIT_S
     else:
         status, tail = "exact", f"剛好是時限 {limit} 秒"
     return TimeEstimate(units, seconds, limit, status, f"預估約 {seconds} 秒，{tail}（這只是估計）。")
+
+
+# ---------- 語音作答：用實際錄音長度，不用估計 ----------
+
+
+def describe_recording(audio_seconds: float, limit: int = DEFAULT_LIMIT_SECONDS) -> str:
+    """實際錄音長度與上限。超過時沿用「超過時限 N 秒 M 秒」的說法。這是量到的，不是估計。"""
+    seconds = round(audio_seconds)
+    text = f"錄音 {seconds} 秒 / 上限 {limit} 秒"
+    if seconds > limit:
+        text += f"，超過時限 {limit} 秒 {seconds - limit} 秒"
+    return text + "。"
+
+
+def measured_rate(text: str, speech_seconds: float) -> float | None:
+    """實際語速（單位 / 秒）= 送出文字的單位數 ÷ 說話秒數（扣掉靜音，取自 VAD）。沒有內容或沒有說話時回傳 None。"""
+    units = count_units(text)
+    if units == 0 or speech_seconds <= 0:
+        return None
+    return units / speech_seconds
+
+
+def describe_rate(text: str, speech_seconds: float, configured_rate: float = DEFAULT_RATE) -> str | None:
+    rate = measured_rate(text, speech_seconds)
+    if rate is None:
+        return None
+    return f"你的語速約每秒 {rate:.1f} 單位（目前估計值設定為每秒 {configured_rate:g}）。"

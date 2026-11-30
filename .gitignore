@@ -22,3 +22,10 @@ transcripts/
 *.pdf
 *.jpg
 *.jpeg
+
+# 錄音與音檔：可能含個人聲音，不可以 commit
+recordings/
+*.wav
+*.m4a
+*.mp3
+*.webm
